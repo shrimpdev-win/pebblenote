@@ -53,7 +53,7 @@ function Draw-Note($Graphics, [single]$X, [single]$Y, [single]$Angle, [string]$P
 
 function Save-Artwork([string]$Name, [int]$Width, [int]$Height, [scriptblock]$Draw) {
     # Author at NSIS's logical size, then emit a 2x opaque 24-bit BMP for high DPI.
-    # MUI's AspectFitHeight scales this down to the native image control.
+    # MUI's FitControl scales this inside the native image control without overlapping text.
     $scale = 4
     $density = 2
     $canvas = [Drawing.Bitmap]::new($Width * $scale, $Height * $scale)

@@ -1,9 +1,10 @@
 ; Tauri includes this file before declaring MUI pages. Keep presentation here
 ; so the upstream install, update, WebView2 and uninstall logic stays current.
 !define MUI_HEADERIMAGE_RIGHT
-!define MUI_HEADERIMAGE_BITMAP_STRETCH AspectFitHeight
-!define MUI_HEADERIMAGE_UNBITMAP_STRETCH AspectFitHeight
-!define MUI_WELCOMEFINISHPAGE_BITMAP_STRETCH AspectFitHeight
+!define MUI_HEADERIMAGE_BITMAP_STRETCH FitControl
+!define MUI_HEADERIMAGE_UNBITMAP_STRETCH FitControl
+!define MUI_WELCOMEFINISHPAGE_BITMAP_STRETCH FitControl
+!define MUI_UNWELCOMEFINISHPAGE_BITMAP_STRETCH FitControl
 !define MUI_TEXTCOLOR "1B1B1F"
 !define MUI_WELCOMEPAGE_TITLE "$(PebbleWelcomeTitle)"
 !define MUI_WELCOMEPAGE_TEXT "$(PebbleWelcomeText)"
