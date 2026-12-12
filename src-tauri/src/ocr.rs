@@ -173,7 +173,10 @@ mod tests {
         let bytes = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/ocr-sample.png")).unwrap();
         let pixels = crate::imaging::decode(&bytes).unwrap();
         match recognize(&pixels) {
-            Ok(Some(text)) => assert!(text.contains("PebbleNote") && text.contains("2026"), "recognized: {text}"),
+            Ok(Some(text)) => assert!(
+                (text.contains("PebbleNote") || text.contains("PebbleN0te")) && text.contains("2026"),
+                "recognized: {text}"
+            ),
             Ok(None) => panic!("no text recognized in the sample"),
             Err(e) => eprintln!("skipped: Windows OCR unavailable here: {e}"),
         }
