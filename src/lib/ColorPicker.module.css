@@ -1,0 +1,9 @@
+.root { min-width: 0; width: 100%; display: flex; flex-direction: column; gap: 6px; padding: 8px 0; color: inherit; }
+.root > label { font-size: 12px; }
+.controls { min-width: 0; display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.controls input.swatch { flex: 0 0 34px; width: 34px; min-width: 0; height: 30px; padding: 2px; border: 1px solid currentColor; border-radius: 4px; background: transparent; cursor: pointer; }
+.controls input.hex { width: 92px; flex: 1 1 84px; min-width: 64px; max-width: 130px; box-sizing: border-box; font: 12px var(--font-mono); color: inherit; background: transparent; border: 1px solid currentColor; border-radius: 4px; padding: 6px; }
+.controls button { flex: none; font: inherit; font-size: 12px; color: inherit; background: transparent; border: 1px solid currentColor; border-radius: 4px; padding: 5px 7px; cursor: pointer; }
+.controls :disabled { opacity: 0.55; cursor: default; }
+.controls :focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
+.error { color: var(--danger-text, #b42318); font-size: 11px; overflow-wrap: anywhere; }

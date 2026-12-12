@@ -1,0 +1,7 @@
+.overlay { position: fixed; inset: 0; z-index: 100; background: rgba(0,0,0,.38); display: flex; align-items: center; justify-content: center; padding: 20px; }
+.dialog { width: 400px; max-width: 100%; max-height: 100%; overflow: auto; border-radius: var(--radius-card); border: 1px solid var(--line-strong); background: var(--panel-solid); color: var(--text); padding: 20px; box-shadow: var(--shadow-card); }
+.dialog p { margin: 12px 0 20px; line-height: 1.6; white-space: pre-line; overflow-wrap: anywhere; }
+.buttons { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; }
+.buttons button { min-height: 32px; font: inherit; border: 1px solid var(--line-strong); border-radius: var(--radius-btn); background: var(--input-bg); color: var(--text); padding: 6px 12px; cursor: pointer; }
+.buttons .danger { color: var(--danger-text); }
+.buttons button:disabled { opacity: .5; cursor: default; }

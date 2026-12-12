@@ -1,0 +1,57 @@
+[package]
+name = "pebblenote"
+version = "0.3.0"
+description = "Clipboard history and desktop sticky notes"
+authors = ["shrimpdev"]
+license = "GPL-3.0-only"
+homepage = "https://shrimpdev.win/en/programs/pebblenote/"
+repository = "https://github.com/shrimpdev-win/pebblenote"
+edition = "2024"
+
+# See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
+
+[lib]
+# The `_lib` suffix may seem redundant but it is necessary
+# to make the lib name unique and wouldn't conflict with the bin name.
+# This seems to be only an issue on Windows, see https://github.com/rust-lang/cargo/issues/8519
+name = "pebblenote_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[features]
+# Explicitly opt-in local native harness. Never enabled by normal builds.
+native-validation = ["tauri/devtools"]
+
+[dependencies]
+tauri = { version = "2", features = ["image-png", "tray-icon"] }
+tauri-plugin-opener = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tauri-plugin-single-instance = "2.5.4"
+tauri-plugin-autostart = "2.7.0"
+tauri-plugin-log = "2.10.1"
+log = "0.4.34"
+thiserror = "2.0.21"
+r2d2 = "0.8.10"
+r2d2_sqlite = { version = "0.35.0", features = ["bundled"] }
+clipboard-win = { version = "5.4.1", features = ["monitor"] }
+sha2 = "0.11.1"
+hex = "0.4.3"
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "ico"] }
+windows = { version = "0.62.2", features = ["ApplicationModel", "Win32_Storage_Packaging_Appx", "Win32_System_WinRT", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Accessibility", "Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_UI_HiDpi", "Win32_UI_Shell", "Win32_System_Com", "Win32_UI_WindowsAndMessaging", "Win32_System_LibraryLoader", "Win32_System_Threading", "Win32_System_DataExchange", "Win32_Security", "Win32_System_SystemInformation", "Media_Ocr", "Graphics_Imaging", "Security_Cryptography", "Storage_Streams", "Foundation_Collections"] }
+webview2-com = "0.39.1"
+tauri-plugin-global-shortcut = "2.4.1"
+tauri-plugin-dialog = "2.8.3"
+zip = { version = "9.0.5", default-features = false, features = ["deflate"] }
+sys-locale = "0.3.2"
+tempfile = "3.27.0"
+
+
+# Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = 3
+strip = true

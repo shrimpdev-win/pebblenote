@@ -1,0 +1,217 @@
+.root {
+  /* html/body/#root are 100% tall; 100vh would be scaled again by the root zoom (text size). */
+  height: 100%;
+  display: flex;
+  background: var(--window-bg);
+  color: var(--text);
+}
+
+.side {
+  width: 200px;
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 16px 10px;
+  border-right: 1px solid var(--line);
+}
+.side button {
+  text-align: left;
+  font: inherit;
+  padding: 8px 10px;
+  border: 0;
+  border-radius: var(--radius-btn);
+  background: transparent;
+  color: var(--text);
+  cursor: pointer;
+}
+.side button:hover { background: var(--hover); }
+/* Anchor the translucent highlight to a readable surface over window gradients. */
+.side button.on { background: linear-gradient(var(--accent-soft), var(--accent-soft)), var(--panel-solid); color: var(--accent); font-weight: 600; }
+.side button.primary { background: var(--accent); color: var(--on-accent); font-weight: 600; text-align: center; margin-bottom: 12px; }
+.side button.primary:hover { filter: brightness(1.08); background: var(--accent); }
+.side .settings { margin-top: auto; }
+.hint { font-size: 11px; color: var(--sub); padding: 6px 10px; line-height: 1.5; }
+
+.main { flex: 1; display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+.head { display: flex; flex-wrap: wrap; gap: 10px; padding: 16px 20px 12px; }
+.search {
+  flex: 1 1 180px;
+  min-width: 0;
+  height: 34px;
+  border-radius: var(--radius-btn);
+  background: var(--input-bg);
+  border: 1px solid var(--line);
+  border-bottom: 2px solid var(--accent);
+  display: flex;
+  align-items: center;
+  padding: 0 10px;
+  gap: 8px;
+  color: var(--sub);
+}
+.search input { flex: 1; min-width: 0; border: 0; outline: 0; background: transparent; font: inherit; color: var(--text); }
+.search input::placeholder { color: var(--sub); opacity: 1; }
+/* The whole box shows focus, not a second ring around the bare input inside it. */
+.root .search input:focus-visible { outline: none; }
+.search:focus-within { border-color: var(--accent); }
+.head select {
+  min-width: 0;
+  max-width: 100%;
+  min-height: 34px;
+  font: inherit;
+  color: var(--text);
+  background: var(--input-bg);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-btn);
+  padding: 0 10px;
+}
+
+.error {
+  margin: 0 20px 10px;
+  padding: 8px 12px;
+  border-radius: var(--radius-btn);
+  background: linear-gradient(rgba(217, 48, 37, 0.12), rgba(217, 48, 37, 0.12)), var(--panel-solid);
+  color: var(--danger-text);
+  font-size: 12px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  overflow-wrap: anywhere;
+}
+.error span { flex: 1; min-width: 0; }
+.error button { flex: none; font: inherit; color: inherit; background: transparent; border: 1px solid currentColor; border-radius: var(--radius-btn); padding: 3px 8px; cursor: pointer; }
+.error button:hover { background: rgba(217, 48, 37, 0.06); }
+.empty { margin: 32px 20px; color: var(--sub); overflow-wrap: anywhere; }
+.empty p { margin: 0; }
+.emptyAction, .moreButton { margin-top: 10px; border: 1px solid var(--line-strong); background: var(--input-bg); color: var(--text); border-radius: var(--radius-btn); font: inherit; font-size: 12px; padding: 5px 10px; cursor: pointer; }
+.emptyAction:hover, .moreButton:hover { background: linear-gradient(var(--hover), var(--hover)), var(--input-bg); }
+.moreButton:disabled { opacity: 0.5; cursor: default; }
+.status { flex: none; padding: 6px 20px 10px; font-size: 12px; color: var(--sub); }
+
+.grid {
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  overflow-y: auto;
+  padding: 4px 20px 20px;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(200px, 100%), 1fr));
+  grid-auto-rows: 180px;
+  gap: 14px;
+}
+
+.card {
+  min-width: 0;
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  border-radius: var(--radius-card);
+  border-top: 8px solid;
+  outline: calc(var(--border-w) - 1px) solid var(--line);
+  padding: 10px 14px 10px;
+  color: var(--note-text);
+  font-family: var(--font-note);
+  box-shadow: var(--shadow-card), 0 2px 8px rgba(0, 0, 0, 0.1);
+  overflow: hidden;
+  cursor: default;
+}
+.card h3 { font-size: 14px; font-weight: 600; margin-bottom: 4px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.untitled { color: var(--note-muted); font-weight: 400; }
+.card p {
+  /* A flexible height can cut through the last line when thumbnails use the space. */
+  flex: none;
+  font-size: 12px;
+  line-height: 1.55;
+  max-height: 7.75em;
+  opacity: var(--note-preview-opacity, 0.8);
+  white-space: pre-line;
+  overflow: hidden;
+  display: -webkit-box;
+  -webkit-line-clamp: 5;
+  -webkit-box-orient: vertical;
+}
+.thumbs + p { -webkit-line-clamp: 2; max-height: 3.1em; }
+.card footer { position: relative; display: flex; flex: none; justify-content: space-between; align-items: center; font-size: 11px; color: var(--note-muted); margin-top: auto; padding-top: 6px; }
+.badge, .badgeOn { padding: 1px 7px; border-radius: 999px; background: rgba(0, 0, 0, 0.08); color: var(--note-badge-text, var(--note-muted)); }
+.badgeOn { background: rgba(43, 108, 255, 0.16); color: var(--note-badge-on-text, var(--note-text)); }
+
+/* Hover actions float just above the footer so the date and badge stay readable (PRD-0.2 D-15). */
+.actions {
+  border: 0;
+  margin: 0;
+  min-width: 0;
+  position: absolute;
+  left: -14px;
+  right: -14px;
+  bottom: 100%;
+  display: none;
+  gap: 6px;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  padding: 8px 10px;
+  /* Fade into the card's own paper so dark (Neon) and custom colours do not get a white band. */
+  background: linear-gradient(transparent, var(--note-bg, #fff) 40%);
+}
+.card.selectable { user-select: none; }
+.card.selectable h3 { padding-left: 28px; }
+.card.checked { outline: 3px solid var(--accent); outline-offset: -3px; }
+.selectionCheck { position: absolute; left: 12px; top: 8px; width: 24px; height: 24px; display: grid; place-items: center; }
+.selectionCheck input { width: 18px; height: 18px; accent-color: var(--accent); cursor: pointer; }
+.card:hover .actions, .card:focus-within .actions { display: flex; }
+.card:focus-visible, .actions button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.moreButton { flex: none; display: block; margin: 8px auto 16px; padding: 6px 18px; }
+.actions button {
+  font: inherit;
+  font-size: 12px;
+  padding: 4px 10px;
+  border: 1px solid rgba(0, 0, 0, 0.15);
+  border-radius: var(--radius-btn);
+  background: #fff;
+  color: #1b1b1f;
+  cursor: pointer;
+}
+.actions button:hover { background: #f1f1f4; }
+.actions button:disabled { opacity: 0.5; cursor: default; }
+.actions .danger { background: #d93025; border-color: #d93025; color: #fff; }
+.actions .danger:hover { background: #b9261c; }
+
+.derived { font-weight: 500; opacity: var(--note-preview-opacity, 0.85); }
+.rename {
+  font: inherit;
+  font-size: 14px;
+  font-weight: 600;
+  margin-bottom: 4px;
+  padding: 2px 6px;
+  border: 1px solid var(--accent);
+  border-radius: 4px;
+  background: #fff;
+  color: #1b1b1f;
+  outline: 0;
+}
+.thumbs { display: flex; gap: 4px; margin-bottom: 6px; flex: none; }
+.thumbs img { height: 56px; max-width: 33%; object-fit: cover; border-radius: 4px; background: #fff; }
+.root button:focus-visible, .root select:focus-visible, .root input:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+@container (max-width: 560px) {
+  .root { flex-direction: column; }
+  .side {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    width: 100%;
+    max-height: 42%;
+    min-height: 0;
+    overflow-y: auto;
+    padding: 6px;
+    border-right: 0;
+    border-bottom: 1px solid var(--line);
+  }
+  .side button { padding: 6px; overflow-wrap: anywhere; }
+  .side button.primary { margin-bottom: 0; }
+  .side .settings { margin-top: 0; }
+  .hint { grid-column: 1 / -1; padding: 4px; }
+  .head { padding: 10px 12px; }
+  .grid { padding: 4px 12px 12px; }
+}

@@ -1,0 +1,1010 @@
+import { listen } from "@tauri-apps/api/event";
+import { getCurrentWindow } from "@tauri-apps/api/window";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useT, type Key } from "../i18n";
+import { api, blobUrl, settingsApi, type AppSettings, type Clip, type ClipStats, type ClipboardTabDisplay, type Tab } from "../lib/api";
+import { isComposingKey } from "../lib/keyboard";
+import { LatestOnly } from "../lib/latestOnly";
+import { usePagedList } from "../lib/usePagedList";
+import { useSelection } from "../lib/useSelection";
+import { SelectionBar } from "../lib/SelectionBar";
+import { uiZoom } from "../lib/theme";
+import { WindowControlIcon } from "../lib/WindowControlIcon";
+import { ClipCard } from "./ClipCard";
+import { ContextMenu, clipMenu, type MenuEntry } from "./ContextMenu";
+import styles from "./Flyout.module.css";
+import { errorText } from "../lib/errors";
+import { IconLabel } from "../lib/IconLabel";
+import { acceleratorLabels } from "../lib/shortcutLabels";
+
+const TABS: { id: Tab; label: Key }[] = [
+  { id: "all", label: "flyout.tab.all" },
+  { id: "text", label: "flyout.tab.text" },
+  { id: "image", label: "flyout.tab.image" },
+  { id: "link", label: "flyout.tab.link" },
+];
+const TOAST_MS = 1600;
+/** Failures stay long enough to read (PRD-0.2 D-09); a click dismisses them. */
+const ERROR_TOAST_MS = 5000;
+/** A deleted clip can be restored this long before the deletion is written (PRD-0.2 D-03). */
+const UNDO_MS = 5000;
+const IMAGE_HOVER_MS = 225;
+/** Allow enough time to read the manual-paste instructions. */
+const FALLBACK_TOAST_MS = 2600;
+const EMPTY_CLIPS: Clip[] = [];
+const RESIZE_DIRECTIONS = ["North", "NorthEast", "East", "SouthEast", "South", "SouthWest", "West", "NorthWest"] as const;
+const emptyPinnedFilters = (): Record<Tab, boolean> => ({ all: false, text: false, image: false, link: false });
+
+const hasImage = (c: Clip | undefined) => !!c?.blobHash && (c.kind === "image" || c.kind === "files");
+
+interface HoverImage {
+  id: number;
+  src: string;
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+}
+
+function TabIcon({ tab }: { tab: Tab }) {
+  return <svg aria-hidden="true" focusable="false" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+    {tab === "all" && <><rect x="3" y="3" width="7" height="7" rx="1" /><rect x="14" y="3" width="7" height="7" rx="1" /><rect x="3" y="14" width="7" height="7" rx="1" /><rect x="14" y="14" width="7" height="7" rx="1" /></>}
+    {tab === "text" && <path d="M4 6V3h16v3M12 3v18M8 21h8" />}
+    {tab === "image" && <><rect x="3" y="3" width="18" height="18" rx="2" /><circle cx="8" cy="8" r="1.5" /><path d="m3 17 5-5 4 4 4-6 5 7" /></>}
+    {tab === "link" && <><path d="m10 13 4-4M8 16l-2 2a4 4 0 0 1-6-6l4-4a4 4 0 0 1 6 0" transform="translate(2 0)" /><path d="m14 8 2-2a4 4 0 0 1 6 6l-4 4a4 4 0 0 1-6 0" transform="translate(-2 0)" /></>}
+  </svg>;
+}
+
+export default function Flyout() {
+  const t = useT();
+  const [query, setQuery] = useState("");
+  // Searches start at once; while one runs, only the newest input waits (PRD-0.2 B-06).
+  const searchGate = useRef<LatestOnly | null>(null);
+  searchGate.current ??= new LatestOnly();
+  const [nativeVisible, setNativeVisible] = useState(false);
+  const nativeVisibleRef = useRef(false);
+  const dataDirty = useRef(true);
+  const statsGeneration = useRef(0);
+  const [shownReset, setShownReset] = useState(0);
+  const [tab, setTab] = useState<Tab>("all");
+  const [tabDisplay, setTabDisplay] = useState<ClipboardTabDisplay>("text");
+  const [pinnedFilters, setPinnedFilters] = useState(emptyPinnedFilters);
+  const pinnedOnly = pinnedFilters[tab];
+  const pinnedOnlyRef = useRef(pinnedOnly);
+  pinnedOnlyRef.current = pinnedOnly;
+  const list = usePagedList(
+    JSON.stringify([query, tab, pinnedOnly, shownReset]),
+    (offset, limit) => searchGate.current!.run(() => api.clipsPage(query, tab, offset, limit, pinnedOnly)),
+    nativeVisible,
+  );
+  // Clips deleted within the last few seconds stay in the database until the undo window ends.
+  const [pendingDelete, setPendingDelete] = useState<{ ids: number[]; timer: number } | null>(null);
+  const pendingDeleteRef = useRef(pendingDelete);
+  pendingDeleteRef.current = pendingDelete;
+  // Keep a deleted row hidden until both the write and the refreshed list agree.
+  // Clearing the undo state alone used to bring the row back during slow IPC.
+  const [deletions, setDeletions] = useState<ReadonlyMap<number, boolean>>(() => new Map());
+  useEffect(() => {
+    if (list.loading || list.error || deletions.size === 0) return;
+    const visibleIds = new Set(list.items.map((item) => item.id));
+    setDeletions((previous) => {
+      const next = new Map(previous);
+      for (const [id, committed] of next) if (committed && !visibleIds.has(id)) next.delete(id);
+      return next.size === previous.size ? previous : next;
+    });
+  }, [list.items, list.loading, list.error, deletions]);
+  // Rows of a new search scope only: old results are never actionable under new input.
+  const items = useMemo(
+    () => pendingDelete || deletions.size
+      ? list.items.filter((item) => !pendingDelete?.ids.includes(item.id) && !deletions.has(item.id))
+      : list.items,
+    [list.items, pendingDelete, deletions],
+  );
+  const loading = list.loading;
+  const error = list.error;
+  // The last settled rows stay on screen while the next search loads, so the list does not
+  // blank and remount on every keystroke. They are inert and hidden from assistive tech.
+  const settledRows = useRef<Clip[]>(EMPTY_CLIPS);
+  if (!loading && !error) settledRows.current = items;
+  const staleRows = loading && items.length === 0 ? settledRows.current : EMPTY_CLIPS;
+  const { nextOffset, controller } = list;
+  const selection = useSelection(JSON.stringify([query, tab, pinnedOnly, shownReset]), items.map((item) => item.id), !loading && !error);
+  const selectionRef = useRef(selection);
+  selectionRef.current = selection;
+  const [bulkBusy, setBulkBusy] = useState(false);
+  const bulkRunning = useRef(false);
+  const [selectedId, setSelectedId] = useState<number | null>(null);
+  const selectedIdRef = useRef(selectedId);
+  selectedIdRef.current = selectedId;
+  const [stats, setStats] = useState<ClipStats | null>(null);
+  const [flyoutShortcut, setFlyoutShortcut] = useState<string | null>(null);
+  useEffect(() => {
+    let disposed = false;
+    let revision = 0;
+    const refresh = () => {
+      const request = ++revision;
+      settingsApi.shortcuts()
+        .then((list) => {
+          if (disposed || request !== revision) return;
+          const accelerator = list.find((entry) => entry.action === "flyout")?.accelerator;
+          setFlyoutShortcut(accelerator ? acceleratorLabels(accelerator).join("+") : null);
+        })
+        .catch(() => { if (!disposed && request === revision) setFlyoutShortcut(null); });
+    };
+    refresh();
+    // Settings can change this shortcut while the persistent flyout stays open.
+    window.addEventListener("focus", refresh);
+    return () => { disposed = true; window.removeEventListener("focus", refresh); };
+  }, []);
+  const [preview, setPreview] = useState<Clip | null>(null);
+  const [toast, setToast] = useState<string | null>(null);
+  const [menu, setMenu] = useState<{ x: number; y: number; items: MenuEntry[] } | null>(null);
+  const closeMenu = useCallback(() => setMenu(null), []);
+  /** Pin controls whether the window stays above other windows, never whether it stays open. */
+  const [pinned, setPinned] = useState(false);
+  const pinnedRef = useRef<boolean | null>(null);
+  const [pinBusy, setPinBusy] = useState(true);
+  const pinBusyRef = useRef(true);
+
+  const inputRef = useRef<HTMLInputElement>(null);
+  const sentinelRef = useRef<HTMLDivElement>(null);
+  const listRef = useRef<HTMLDivElement>(null);
+  const previewRef = useRef<HTMLButtonElement>(null);
+
+  const [hoverImage, setHoverImage] = useState<HoverImage | null>(null);
+  const hoverCandidate = useRef<{ id: number; hash: string; x: number; y: number } | null>(null);
+  const hoverTimer = useRef<number | undefined>(undefined);
+  const hoverLoader = useRef<HTMLImageElement | null>(null);
+  const hoverBlocked = useRef(false);
+  hoverBlocked.current = !!menu || !!preview || loading;
+  const cancelImageHover = useCallback(() => {
+    window.clearTimeout(hoverTimer.current);
+    hoverTimer.current = undefined;
+    hoverCandidate.current = null;
+    if (hoverLoader.current) {
+      hoverLoader.current.onload = null;
+      hoverLoader.current.onerror = null;
+      hoverLoader.current.removeAttribute("src");
+      hoverLoader.current = null;
+    }
+    setHoverImage(null);
+  }, []);
+  const imageHover = useCallback((clip: Clip, event: React.PointerEvent<HTMLDivElement>) => {
+    if (hoverBlocked.current || event.pointerType !== "mouse" || event.buttons ||
+        !(event.target instanceof HTMLImageElement) || !hasImage(clip)) {
+      cancelImageHover();
+      return;
+    }
+    const hash = clip.blobHash!;
+    const active = hoverCandidate.current;
+    if (active?.id === clip.id && active.hash === hash) {
+      // Track only in a ref before display. The popup stays anchored after opening,
+      // so pointer motion never forces a card/list render or chases the cursor.
+      active.x = event.clientX;
+      active.y = event.clientY;
+      return;
+    }
+    cancelImageHover();
+    const candidate = { id: clip.id, hash, x: event.clientX, y: event.clientY };
+    hoverCandidate.current = candidate;
+    hoverTimer.current = window.setTimeout(() => {
+      hoverTimer.current = undefined;
+      if (hoverCandidate.current !== candidate || hoverBlocked.current) return;
+      const image = new Image();
+      hoverLoader.current = image;
+      image.onload = () => {
+        if (hoverCandidate.current !== candidate || hoverBlocked.current) return;
+        if (!image.naturalWidth || !image.naturalHeight) { cancelImageHover(); return; }
+        const zoom = uiZoom();
+        const vw = window.innerWidth / zoom;
+        const vh = window.innerHeight / zoom;
+        const margin = 8;
+        const maxWidth = Math.max(1, Math.min(360, vw - margin * 2) - 2);
+        const maxHeight = Math.max(1, Math.min(300, vh - margin * 2) - 2);
+        const scale = Math.min(1, maxWidth / image.naturalWidth, maxHeight / image.naturalHeight);
+        const width = image.naturalWidth * scale + 2;
+        const height = image.naturalHeight * scale + 2;
+        const x = candidate.x / zoom;
+        const y = candidate.y / zoom;
+        const gap = 12 / zoom;
+        const above = y - height - gap;
+        const below = y + gap;
+        const preferredTop = above >= margin ? above : below + height <= vh - margin ? below : above;
+        const left = Math.max(margin, Math.min(x - width / 2, vw - width - margin));
+        const top = Math.max(margin, Math.min(preferredTop, vh - height - margin));
+        image.onload = null;
+        image.onerror = null;
+        hoverLoader.current = null;
+        setHoverImage({ id: candidate.id, src: image.src, left, top, width, height });
+      };
+      image.onerror = cancelImageHover;
+      // Use the existing preview endpoint; never fetch the full-resolution original.
+      image.src = blobUrl("preview", hash);
+    }, IMAGE_HOVER_MS);
+  }, [cancelImageHover]);
+
+  useEffect(cancelImageHover, [query, tab, pinnedOnly, menu, preview, items, cancelImageHover]);
+  useEffect(() => {
+    const visibilityChanged = () => { if (document.hidden) cancelImageHover(); };
+    window.addEventListener("blur", cancelImageHover);
+    window.addEventListener("resize", cancelImageHover);
+    window.addEventListener("scroll", cancelImageHover, true);
+    window.addEventListener("wheel", cancelImageHover, true);
+    window.addEventListener("pointerdown", cancelImageHover, true);
+    window.addEventListener("keydown", cancelImageHover, true);
+    document.addEventListener("visibilitychange", visibilityChanged);
+    return () => {
+      cancelImageHover();
+      window.removeEventListener("blur", cancelImageHover);
+      window.removeEventListener("resize", cancelImageHover);
+      window.removeEventListener("scroll", cancelImageHover, true);
+      window.removeEventListener("wheel", cancelImageHover, true);
+      window.removeEventListener("pointerdown", cancelImageHover, true);
+      window.removeEventListener("keydown", cancelImageHover, true);
+      document.removeEventListener("visibilitychange", visibilityChanged);
+    };
+  }, [cancelImageHover]);
+
+  const toastTimer = useRef<number | undefined>(undefined);
+  const applyPinned = useCallback((value: boolean) => {
+    pinnedRef.current = value;
+    setPinned(value);
+  }, []);
+  const showToast = useCallback((msg: string, ms = TOAST_MS) => {
+    window.clearTimeout(toastTimer.current);
+    setToast(msg);
+    toastTimer.current = window.setTimeout(() => setToast(null), ms);
+  }, []);
+  useEffect(() => () => {
+    window.clearTimeout(toastTimer.current);
+  }, []);
+
+  useEffect(() => {
+    let disposed = false;
+    let receivedChange = false;
+    const apply = (settings: AppSettings) => {
+      if (!disposed) setTabDisplay(settings.clipboardTabDisplay === "icon" ? "icon" : "text");
+    };
+    const off = listen<AppSettings>("settings://changed", (event) => {
+      cancelImageHover();
+      receivedChange = true;
+      apply(event.payload);
+    });
+    void off.then(() => settingsApi.getAll()).then((settings) => {
+      if (!receivedChange) apply(settings);
+    }).catch(() => { /* Text labels remain usable if settings cannot be read. */ });
+    return () => { disposed = true; void off.then((unlisten) => unlisten()).catch(() => {}); };
+  }, [cancelImageHover]);
+
+  /** Paste could not be delivered (no target / elevated target): the clip is on the clipboard and
+   *  the flyout stays open so the user can continue working after reading the instructions. */
+  const pasteFallback = useCallback(() => {
+    showToast(t("flyout.toast.pasteFallback"), FALLBACK_TOAST_MS);
+  }, [showToast, t]);
+
+  useEffect(() => {
+    let disposed = false;
+    api.flyoutPinned().then((value) => { if (!disposed) applyPinned(value); })
+      .catch((e) => { if (!disposed) showToast(errorText(e), ERROR_TOAST_MS); })
+      .finally(() => {
+        if (!disposed) { pinBusyRef.current = false; setPinBusy(false); }
+      });
+    return () => { disposed = true; };
+  }, [applyPinned, showToast]);
+
+  const togglePinned = useCallback(async () => {
+    if (pinBusyRef.current) return;
+    pinBusyRef.current = true;
+    setPinBusy(true);
+    try {
+      const current = pinnedRef.current ?? await api.flyoutPinned();
+      applyPinned(await api.flyoutSetPinned(!current));
+    } catch (e) {
+      showToast(errorText(e), ERROR_TOAST_MS);
+    } finally {
+      pinBusyRef.current = false;
+      setPinBusy(false);
+    }
+    inputRef.current?.focus();
+  }, [applyPinned, showToast]);
+
+  /** Title row = window drag handle; double-click puts the flyout back in its default corner. */
+  const onTitleMouseDown = (e: React.MouseEvent) => {
+    if (e.button !== 0 || (e.target as HTMLElement).closest("button, input")) return;
+    e.preventDefault();
+    if (e.detail === 2) api.flyoutResetPosition();
+    else getCurrentWindow().startDragging();
+  };
+
+  const startResize = (e: React.PointerEvent, direction: typeof RESIZE_DIRECTIONS[number]) => {
+    if (e.button !== 0 || !e.isPrimary) return;
+    e.preventDefault();
+    e.stopPropagation();
+    void getCurrentWindow().startResizeDragging(direction).catch((error) => showToast(errorText(error), ERROR_TOAST_MS));
+  };
+
+  const refreshStats = useCallback(() => {
+    if (!nativeVisibleRef.current) { dataDirty.current = true; return; }
+    const request = ++statsGeneration.current;
+    api.clipsStats().then((value) => {
+      if (nativeVisibleRef.current && request === statsGeneration.current) setStats(value);
+    }).catch((error) => {
+      if (nativeVisibleRef.current && request === statsGeneration.current) showToast(errorText(error), ERROR_TOAST_MS);
+    });
+  }, [showToast]);
+  const reload = useCallback(() => {
+    if (!nativeVisibleRef.current) { dataDirty.current = true; return; }
+    dataDirty.current = false;
+    void controller.refresh(undefined, selectedIdRef.current);
+    refreshStats();
+  }, [controller, refreshStats]);
+
+  useEffect(() => {
+    setSelectedId(null);
+  }, [query, tab, pinnedOnly]);
+
+  useEffect(() => {
+    setSelectedId((id) => items.some((item) => item.id === id) ? id : items[0]?.id ?? null);
+  }, [items]);
+
+  // Live updates from the clipboard listener and flyout lifecycle.
+  useEffect(() => {
+    let disposed = false;
+    let visibilityRevision = 0;
+    let refreshTimer: number | undefined;
+    const reloadSoon = () => {
+      if (disposed) return;
+      dataDirty.current = true;
+      if (!nativeVisibleRef.current) return;
+      if (refreshTimer !== undefined) return;
+      refreshTimer = window.setTimeout(() => {
+        refreshTimer = undefined;
+        reload();
+      }, 150);
+    };
+    const subs = [
+      listen("clip://added", reloadSoon),
+      listen("clip://updated", reloadSoon),
+      listen<{ ids: number[] }>("clip://removed", (e) => {
+        if (disposed) return;
+        if (selectedIdRef.current !== null && e.payload.ids.includes(selectedIdRef.current)) {
+          selectedIdRef.current = null;
+          setSelectedId(null);
+        }
+        reloadSoon();
+      }),
+      listen("capture://paused", () => { if (!disposed) refreshStats(); }),
+      listen("flyout://hidden", () => {
+        if (disposed) return;
+        visibilityRevision++;
+        nativeVisibleRef.current = false;
+        setNativeVisible(false);
+        dataDirty.current = true;
+        statsGeneration.current++;
+        controller.cancel();
+        window.clearTimeout(refreshTimer);
+        refreshTimer = undefined;
+        cancelImageHover();
+      }),
+      listen<{ reset?: boolean } | null>("flyout://shown", (event) => {
+        if (disposed) return;
+        visibilityRevision++;
+        const wasVisible = nativeVisibleRef.current;
+        nativeVisibleRef.current = true;
+        setNativeVisible(true);
+        window.clearTimeout(refreshTimer);
+        refreshTimer = undefined;
+        cancelImageHover();
+        // Bringing an already-open panel forward must preserve the current task.
+        if (event.payload?.reset === false) {
+          if (wasVisible && dataDirty.current) reload();
+          else if (!wasVisible) { dataDirty.current = false; refreshStats(); }
+          return;
+        }
+        dataDirty.current = false;
+        setQuery("");
+        setTab("all");
+        setPinnedFilters(emptyPinnedFilters());
+        setSelectedId(null);
+        setPreview(null);
+        setMenu(null);
+        setShownReset((value) => value + 1);
+        refreshStats();
+        inputRef.current?.focus();
+      }),
+    ];
+    // DOM visibility can disagree with the hidden native HWND. Subscribe first,
+    // then ignore any initial getter response overtaken by a native lifecycle event.
+    void Promise.all(subs).then(() => getCurrentWindow().isVisible()).then((visible) => {
+      if (disposed || visibilityRevision !== 0) return;
+      nativeVisibleRef.current = visible;
+      setNativeVisible(visible);
+      if (visible) { dataDirty.current = false; refreshStats(); }
+    }).catch((error) => { if (!disposed && visibilityRevision === 0) showToast(errorText(error), ERROR_TOAST_MS); });
+    return () => {
+      disposed = true;
+      statsGeneration.current++;
+      window.clearTimeout(refreshTimer);
+      subs.forEach((p) => p.then((off) => off()));
+    };
+  }, [reload, controller, showToast, cancelImageHover, refreshStats]);
+
+  useEffect(() => {
+    const el = sentinelRef.current;
+    if (!nativeVisible || !el || loading || error || nextOffset === null) return;
+    // Prefetch before the last row so keyboard navigation does not need to expose the sentinel.
+    const io = new IntersectionObserver(
+      (entries) => nativeVisibleRef.current && entries[0]?.isIntersecting && void controller.loadMore(),
+      { root: listRef.current, rootMargin: "0px 0px 160px 0px" },
+    );
+    io.observe(el);
+    return () => io.disconnect();
+  }, [controller, loading, error, nextOffset, nativeVisible]);
+
+  const current = items.find((item) => item.id === selectedId);
+  const selected = items.findIndex((item) => item.id === selectedId);
+
+  const selectCard = useCallback((index: number, event?: React.MouseEvent) => {
+    const id = items[index]?.id;
+    if (id !== undefined && event && event.button === 0 && !bulkRunning.current
+      && (selectionRef.current.active || event.ctrlKey || event.metaKey || event.shiftKey)) {
+      selectionRef.current.choose(id, event.shiftKey, event.ctrlKey || event.metaKey, selectedIdRef.current);
+    }
+    setSelectedId(items[index]?.id ?? null);
+    listRef.current?.focus();
+  }, [items]);
+
+  useEffect(() => {
+    if (!preview) return;
+    const previous = document.activeElement as HTMLElement | null;
+    previewRef.current?.focus();
+    return () => { if (previous?.isConnected) previous.focus(); };
+  }, [preview]);
+
+  const paste = useCallback(async (clip: Clip | undefined) => {
+    if (!clip) return;
+    try {
+      const delivered = await api.clipPaste(clip.id);
+      if (!delivered) pasteFallback();
+    } catch (e) {
+      showToast(errorText(e), ERROR_TOAST_MS);
+    }
+  }, [showToast, pasteFallback]);
+
+  const pastePlain = useCallback(async (clip: Clip | undefined) => {
+    if (!clip) return;
+    try {
+      const delivered = await api.clipPastePlain(clip.id);
+      if (!delivered) pasteFallback();
+    } catch (e) {
+      showToast(errorText(e), ERROR_TOAST_MS);
+    }
+  }, [showToast, pasteFallback]);
+
+  const pasteAsFile = useCallback(async (clip: Clip) => {
+    try {
+      const delivered = await api.clipPasteAsFile(clip.id);
+      if (!delivered) pasteFallback();
+    } catch (e) {
+      showToast(errorText(e), ERROR_TOAST_MS);
+    }
+  }, [showToast, pasteFallback]);
+
+  const copy = useCallback(async (clip: Clip | undefined) => {
+    if (!clip) return;
+    try {
+      await api.clipCopy(clip.id);
+      showToast(t("flyout.toast.copied"));
+    } catch (e) {
+      showToast(errorText(e), ERROR_TOAST_MS);
+    }
+  }, [showToast, t]);
+
+  const copyPath = useCallback(async (clip: Clip | undefined) => {
+    if (clip?.kind !== "image" || !clip.blobHash) return;
+    try {
+      await api.clipCopyPath(clip.id);
+      showToast(t("flyout.toast.pathCopied"));
+    } catch (e) {
+      showToast(t("flyout.toast.pathCopyFailed", { error: errorText(e) }), ERROR_TOAST_MS);
+    }
+  }, [showToast, t]);
+
+  const copyImageText = useCallback(async (clip: Clip | undefined) => {
+    if (!clip?.blobHash) return;
+    try {
+      await api.clipCopyImageText(clip.id);
+      showToast(t("flyout.toast.imageTextCopied"));
+    } catch (e) {
+      showToast(errorText(e), ERROR_TOAST_MS);
+    }
+  }, [showToast, t]);
+
+  const togglePin = useCallback(async (clip: Clip | undefined) => {
+    if (!clip) return;
+    const wasPinned = clip.pinned;
+    try {
+      await api.clipPin(clip.id, !wasPinned);
+      // The selected row is known to leave this filter. Do not scan every remaining
+      // page looking for its ID during the native clip://updated refresh.
+      if (pinnedOnlyRef.current && wasPinned && selectedIdRef.current === clip.id) {
+        selectedIdRef.current = null;
+        setSelectedId(null);
+      }
+      showToast(wasPinned ? t("flyout.toast.unpinned") : t("flyout.toast.pinned"));
+    } catch (e) { showToast(errorText(e), ERROR_TOAST_MS); }
+  }, [showToast, t]);
+
+  /** Writes a pending deletion now (undo window over, window hidden, or another delete). */
+  const commitDelete = useCallback(() => {
+    const pending = pendingDeleteRef.current;
+    if (!pending) return;
+    window.clearTimeout(pending.timer);
+    pendingDeleteRef.current = null;
+    setDeletions((previous) => {
+      const next = new Map(previous);
+      pending.ids.forEach((id) => next.set(id, false));
+      return next;
+    });
+    setPendingDelete(null);
+    api.clipDelete(pending.ids).then(() => {
+      setDeletions((previous) => {
+        const next = new Map(previous);
+        pending.ids.forEach((id) => next.set(id, true));
+        return next;
+      });
+    }).catch((e) => {
+      setDeletions((previous) => {
+        const next = new Map(previous);
+        pending.ids.forEach((id) => next.delete(id));
+        return next;
+      });
+      showToast(errorText(e), ERROR_TOAST_MS);
+    });
+  }, [showToast]);
+
+  const removeIds = useCallback((ids: number[]) => {
+    if (!ids.length) return;
+    commitDelete();
+    // The clip disappears at once but is deleted only after the undo window; if the app quits
+    // first, it simply stays (the safe direction).
+    const pending = { ids, timer: window.setTimeout(() => commitDelete(), UNDO_MS) };
+    pendingDeleteRef.current = pending;
+    setPendingDelete(pending);
+    setToast(null);
+  }, [commitDelete]);
+
+  const remove = useCallback((clip: Clip | undefined) => { if (clip) removeIds([clip.id]); }, [removeIds]);
+  const removeSelection = () => { removeIds([...selection.ids]); selection.clear(); };
+  const pinSelection = async (pinned: boolean) => {
+    if (bulkRunning.current || !selection.ids.size) return;
+    bulkRunning.current = true;
+    setBulkBusy(true);
+    const ids = [...selection.ids];
+    try {
+      await api.clipsPinMany(ids, pinned);
+      selection.remove(ids);
+      showToast(t("selection.completed", { n: ids.length }));
+      reload();
+    } catch (error) { showToast(errorText(error), ERROR_TOAST_MS); }
+    finally { bulkRunning.current = false; setBulkBusy(false); }
+  };
+
+  const undoDelete = useCallback(() => {
+    const pending = pendingDeleteRef.current;
+    if (!pending) return;
+    window.clearTimeout(pending.timer);
+    pendingDeleteRef.current = null;
+    setPendingDelete(null);
+    inputRef.current?.focus();
+  }, []);
+
+  // Hiding the window ends the undo window: what the user saw deleted is deleted.
+  useEffect(() => {
+    if (!nativeVisible) commitDelete();
+  }, [nativeVisible, commitDelete]);
+  useEffect(() => {
+    window.addEventListener("pagehide", commitDelete);
+    return () => window.removeEventListener("pagehide", commitDelete);
+  }, [commitDelete]);
+
+  const toNote = useCallback((clip: Clip | undefined) => {
+    if (!clip) return;
+    api
+      .clipToNote(clip.id)
+      .then(() => {
+        showToast(t("flyout.toast.noteCreated"));
+        inputRef.current?.focus();
+      })
+      .catch((err) => showToast(errorText(err), ERROR_TOAST_MS));
+  }, [showToast, t]);
+
+  const dropOut = useCallback((clip: Clip) => {
+    api
+      .clipDropToDesktop(clip.id)
+      .then((note) => {
+        if (note) {
+          showToast(t("flyout.toast.noteCreated"));
+          inputRef.current?.focus();
+        }
+      })
+      .catch((err) => showToast(errorText(err), ERROR_TOAST_MS));
+  }, [showToast, t]);
+
+  const saveFile = useCallback(async (clip: Clip | undefined) => {
+    if (clip?.kind !== "image") return;
+    try {
+      await api.clipSaveFile(clip.id);
+    } catch (e) {
+      showToast(errorText(e), ERROR_TOAST_MS);
+    }
+  }, [showToast]);
+
+  const saveSelection = async () => {
+    if (bulkRunning.current || !selection.ids.size) return;
+    bulkRunning.current = true;
+    setBulkBusy(true);
+    const ids = items.filter((item) => selection.ids.has(item.id)).map((item) => item.id);
+    try {
+      const path = await api.clipsSaveZip(ids);
+      if (path) showToast(t("selection.zipSaved", { n: ids.length, path }), ERROR_TOAST_MS);
+    } catch (error) { showToast(errorText(error), ERROR_TOAST_MS); }
+    finally { bulkRunning.current = false; setBulkBusy(false); }
+  };
+
+  const openMenu = useCallback((clip: Clip, e: { clientX: number; clientY: number }) => {
+    const run = (p: Promise<unknown>) => p.catch((err) => showToast(errorText(err), ERROR_TOAST_MS));
+    setMenu({
+      x: e.clientX,
+      y: e.clientY,
+      items: clipMenu(clip, {
+        paste: () => paste(clip),
+        pastePlain: () => pastePlain(clip),
+        copy: () => copy(clip),
+        copyPath: () => copyPath(clip),
+        copyImageText: () => copyImageText(clip),
+        togglePin: () => togglePin(clip),
+        toNote: () => toNote(clip),
+        preview: () => setPreview(clip),
+        saveFile: () => saveFile(clip),
+        pasteAsFile: () => pasteAsFile(clip),
+        openLink: () => run(api.clipOpenLink(clip.id)),
+        remove: () => remove(clip),
+      }),
+    });
+  }, [paste, pastePlain, copy, copyPath, copyImageText, togglePin, toNote, saveFile, pasteAsFile, remove, showToast]);
+
+  const onKeyDown = (e: KeyboardEvent) => {
+    // Windows/capture shortcuts must never fall through to clip actions.
+    // In particular, Win+Shift+S is not the image-save command Ctrl+S.
+    if (isComposingKey(e) || menu || e.metaKey || e.altKey) return;
+    const inInput = e.target === inputRef.current;
+    const inputHasText = inInput && query.length > 0;
+    const ctrl = e.ctrlKey;
+    const plain = !ctrl && !e.shiftKey;
+    const ctrlOnly = ctrl && !e.shiftKey;
+
+    if (preview) {
+      if (plain && (e.key === "Escape" || e.key === " ")) {
+        e.preventDefault();
+        setPreview(null);
+      } else if (!ctrl && e.key === "Tab") {
+        e.preventDefault();
+        previewRef.current?.focus();
+      }
+      return;
+    }
+    // Native buttons/menus retain Enter/Space and normal Tab navigation.
+    const onList = inInput || e.target === listRef.current || e.target === document.body;
+    if (e.key === "Tab" && ctrl) {
+      e.preventDefault();
+      const i = TABS.findIndex((x) => x.id === tab);
+      setTab(TABS[(i + (e.shiftKey ? TABS.length - 1 : 1)) % TABS.length].id);
+      return;
+    }
+    if (plain && e.key === "Escape") {
+      e.preventDefault();
+      if (selection.active) { if (!bulkBusy) selection.finish(); }
+      else if (query) setQuery("");
+      else api.flyoutHide();
+      return;
+    }
+    if (!onList) return;
+    if (!inInput && ctrlOnly && e.key.toLowerCase() === "a") {
+      e.preventDefault();
+      if (!bulkBusy) selection.all();
+      return;
+    }
+    if (!inInput && selection.active) {
+      if (ctrlOnly && e.key.toLowerCase() === "s") { e.preventDefault(); void saveSelection(); return; }
+      if (e.key === " " && plain && current) { e.preventDefault(); if (!bulkBusy) selection.choose(current.id); return; }
+      if (e.key === "Delete" && plain) { e.preventDefault(); if (!bulkBusy) removeSelection(); return; }
+      if (ctrlOnly && e.key.toLowerCase() === "p") { e.preventDefault(); void pinSelection(!items.filter((item) => selection.ids.has(item.id)).every((item) => item.pinned)); return; }
+      if (!ctrl && e.shiftKey && ["ArrowDown", "ArrowUp"].includes(e.key)) {
+        e.preventDefault();
+        const next = items[Math.max(0, Math.min(items.length - 1, selected + (e.key === "ArrowDown" ? 1 : -1)))];
+        if (next && !bulkBusy) { selection.choose(next.id, true, false, selectedId); setSelectedId(next.id); }
+        return;
+      }
+      if (e.key === "Enter") { e.preventDefault(); return; }
+    }
+    if (((plain && e.key === "ContextMenu") || (!ctrl && e.key === "F10" && e.shiftKey)) && current) {
+      e.preventDefault();
+      const rect = document.getElementById(`clip-${current.id}`)?.getBoundingClientRect();
+      openMenu(current, { clientX: rect?.left ?? 8, clientY: rect?.top ?? 8 });
+      return;
+    }
+    switch (true) {
+      case plain && e.key === "ArrowDown":
+        e.preventDefault();
+        setSelectedId(items[Math.min(selected + 1, items.length - 1)]?.id ?? null);
+        break;
+      case plain && e.key === "ArrowUp":
+        e.preventDefault();
+        setSelectedId(items[Math.max(selected - 1, 0)]?.id ?? null);
+        break;
+      case !ctrl && e.key === "Enter" && e.shiftKey:
+        e.preventDefault();
+        pastePlain(current);
+        break;
+      case plain && e.key === "Enter":
+        e.preventDefault();
+        paste(current);
+        break;
+      case ctrlOnly && e.key.toLowerCase() === "c": {
+        const input = inputRef.current;
+        const selectingText = inInput && input && input.selectionStart !== input.selectionEnd;
+        if (!selectingText) {
+          e.preventDefault();
+          copy(current);
+        }
+        break;
+      }
+      case ctrlOnly && e.key.toLowerCase() === "p":
+        e.preventDefault();
+        togglePin(current);
+        break;
+      case ctrlOnly && e.key.toLowerCase() === "m":
+        e.preventDefault();
+        toNote(current);
+        break;
+      case ctrlOnly && e.key.toLowerCase() === "s":
+        e.preventDefault();
+        saveFile(current);
+        break;
+      case plain && e.key === "Delete" && !inputHasText:
+        e.preventDefault();
+        remove(current);
+        break;
+      // Ctrl+Z restores the clip deleted a moment ago, unless the search box has text to undo.
+      case ctrlOnly && e.key.toLowerCase() === "z" && !inputHasText && pendingDeleteRef.current !== null:
+        e.preventDefault();
+        undoDelete();
+        break;
+      case plain && e.key === " " && !inputHasText && hasImage(current):
+        e.preventDefault();
+        setPreview(current ?? null);
+        break;
+    }
+  };
+
+  // Listen on the window: clicking a card moves focus to <body>, outside this component's tree.
+  const keyHandler = useRef(onKeyDown);
+  keyHandler.current = onKeyDown;
+  useEffect(() => {
+    const listener = (e: KeyboardEvent) => keyHandler.current(e);
+    window.addEventListener("keydown", listener);
+    return () => window.removeEventListener("keydown", listener);
+  }, []);
+
+  return (
+    <main className={styles.root}>
+      {RESIZE_DIRECTIONS.map((direction) => (
+        <div
+          key={direction}
+          className={styles.resizeHandle}
+          data-resize-direction={direction}
+          aria-hidden="true"
+          title={t("flyout.resizeHint")}
+          onPointerDown={(event) => startResize(event, direction)}
+        />
+      ))}
+      <div className={styles.panel}>
+        <header className={styles.head}>
+          <div className={styles.title} title={t("flyout.dragHint")} onMouseDown={onTitleMouseDown}>
+            <span role="heading" aria-level={1}>{t("flyout.title")}</span>
+            <button
+              type="button"
+              className={`${styles.headBtn} ${styles.settingsButton}`}
+              title={t("flyout.settings")}
+              aria-label={t("flyout.settings")}
+              onClick={() => {
+                // The settings window reads this on open (shared localStorage, same origin).
+                localStorage.setItem("pn.settings.section", "clipboard");
+                api.openPanel("settings");
+              }}
+            >
+              ⚙
+            </button>
+            <small>
+              {stats
+                ? t("flyout.stats", {
+                    count: stats.total.toLocaleString(),
+                    retention: stats.retentionDays ? t("flyout.retentionDays", { n: stats.retentionDays }) : t("flyout.retentionUnlimited"),
+                  })
+                : ""}
+            </small>
+            <button
+              type="button"
+              className={`${styles.headBtn} ${pinned ? styles.on : ""}`}
+              title={pinned ? t("flyout.unpin") : t("flyout.pin")}
+              aria-label={pinned ? t("flyout.unpin") : t("flyout.pin")}
+              aria-pressed={pinned}
+              disabled={pinBusy}
+              aria-busy={pinBusy}
+              onClick={togglePinned}
+            >
+              <WindowControlIcon kind="top" />
+            </button>
+            <button
+              type="button"
+              className={styles.headBtn}
+              title={t("flyout.close")}
+              aria-label={t("flyout.close")}
+              onClick={() => api.flyoutHide()}
+            >
+              <WindowControlIcon kind="close" />
+            </button>
+          </div>
+          {stats?.capturePaused && (
+            <div className={styles.paused} role="status">
+              <span><IconLabel text={t("flyout.paused")} /></span>
+              <button type="button" onClick={() => settingsApi.setPaused(false).catch((e) => showToast(errorText(e), ERROR_TOAST_MS))}>{t("flyout.resume")}</button>
+            </div>
+          )}
+          <label className={styles.search}>
+            🔍
+            <input
+              ref={inputRef}
+              autoFocus
+              value={query}
+              placeholder={t("flyout.search")}
+              aria-label={t("flyout.search")}
+              role="combobox"
+              aria-controls="clip-list"
+              aria-expanded={true}
+              aria-activedescendant={current ? `clip-${current.id}` : undefined}
+              onChange={(e) => setQuery(e.target.value)}
+              spellCheck={false}
+            />
+          </label>
+          <div className={styles.filters}>
+          <nav className={styles.tabs} role="tablist" aria-label={t("flyout.filters")}>
+            {TABS.map((x) => (
+              <button
+                key={x.id}
+                type="button"
+                role="tab"
+                aria-label={t(x.label)}
+                title={t(x.label)}
+                tabIndex={tab === x.id ? 0 : -1}
+                aria-selected={tab === x.id}
+                aria-controls="clip-list"
+                className={`${tab === x.id ? styles.on : ""} ${tabDisplay === "icon" ? styles.iconTab : ""}`}
+                onClick={() => {
+                  setTab(x.id);
+                  inputRef.current?.focus();
+                }}
+                onKeyDown={(e) => {
+                  if (isComposingKey(e.nativeEvent) || e.ctrlKey || e.altKey || e.metaKey || e.shiftKey) return;
+                  if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(e.key)) return;
+                  e.preventDefault();
+                  const i = TABS.findIndex((entry) => entry.id === x.id);
+                  const next = e.key === "Home" ? 0 : e.key === "End" ? TABS.length - 1 : (i + (e.key === "ArrowLeft" ? TABS.length - 1 : 1)) % TABS.length;
+                  setTab(TABS[next].id);
+                  (e.currentTarget.parentElement?.children[next] as HTMLElement | undefined)?.focus();
+                }}
+              >
+                {tabDisplay === "icon" ? <TabIcon tab={x.id} /> : t(x.label)}
+              </button>
+            ))}
+          </nav>
+          <button
+            type="button"
+            role="switch"
+            aria-checked={pinnedOnly}
+            aria-controls="clip-list"
+            className={`${styles.pinnedFilter} ${pinnedOnly ? styles.pinnedFilterOn : ""}`}
+            onClick={() => setPinnedFilters((filters) => ({ ...filters, [tab]: !filters[tab] }))}
+          >
+            <span className={styles.filterTrack} aria-hidden="true"><span /></span>
+            <span>{t("flyout.pinnedOnly")}</span>
+          </button>
+          </div>
+        </header>
+
+        <SelectionBar className={styles.selectionBar} selection={selection} available={items.length} busy={bulkBusy}>
+          <button type="button" onClick={() => void saveSelection()}>{t("selection.downloadZip")}</button>
+          <button type="button" onClick={() => void pinSelection(true)}>{t("selection.pin")}</button>
+          <button type="button" onClick={() => void pinSelection(false)}>{t("selection.unpin")}</button>
+          <button type="button" onClick={removeSelection}>{t("selection.delete")}</button>
+        </SelectionBar>
+        <div ref={listRef} id="clip-list" className={`${styles.list} ${tab === "image" ? styles.grid : ""}`} role="listbox" aria-multiselectable={selection.active} tabIndex={0} aria-label={t("flyout.title")} aria-activedescendant={current ? `clip-${current.id}` : undefined} aria-busy={loading}>
+          <div className={staleRows.length ? styles.staleRows : styles.rows} aria-hidden={staleRows.length ? true : undefined} inert={staleRows.length > 0}>
+              {(staleRows.length ? staleRows : items).map((clip, i) => (
+                <ClipCard
+                  key={clip.id}
+                  clip={clip}
+                  imageGallery={tab === "image"}
+                  index={i}
+                  selected={staleRows.length === 0 && i === selected}
+                  selectionMode={selection.active}
+                  checked={selection.ids.has(clip.id)}
+                  busy={bulkBusy}
+                  onSelect={selectCard}
+                  onCopy={copy}
+                  onPin={togglePin}
+                  onDelete={remove}
+                  onContextMenu={openMenu}
+                  onDragOut={dropOut}
+                  onImageHover={imageHover}
+                  onImageLeave={cancelImageHover}
+                />
+              ))}
+          </div>
+          {items.length === 0 && !loading && !error && (
+            <div className={styles.empty}>
+              {query ? t("common.noResults")
+                : pinnedOnly ? t("flyout.emptyPinned")
+                : tab !== "all" ? t("flyout.emptyKind")
+                : stats?.capturePaused ? t("flyout.emptyPaused")
+                : <>{t("flyout.empty")}{flyoutShortcut && <><br /><small>{t("flyout.emptyShortcut", { keys: flyoutShortcut })}</small></>}</>}
+              {(pinnedOnly || (tab !== "all" && !query)) && (
+                <div>
+                  <button type="button" className={styles.emptyAction} onClick={() => {
+                    setPinnedFilters(emptyPinnedFilters());
+                    setTab("all");
+                  }}>{t("flyout.clearFilters")}</button>
+                </div>
+              )}
+            </div>
+          )}
+          <div ref={sentinelRef} style={{ height: 1 }} />
+        </div>
+        {loading && staleRows.length === 0 && <div className={styles.status} role="status">{t("common.loading")}</div>}
+        {error && <div className={styles.status} role="alert">{error} <button type="button" onClick={reload}>{t("common.retry")}</button></div>}
+        {(pendingDelete || toast) && (
+          <div className={`${styles.toast} ${pendingDelete ? styles.undoToast : ""}`} role="status" aria-live="polite" style={{ zIndex: 60 }} onClick={() => setToast(null)}>
+            <span>
+              {toast}
+              {toast && pendingDelete && <br />}
+              {pendingDelete && (pendingDelete.ids.length === 1 ? t("flyout.toast.deleted") : t("selection.deleted", { n: pendingDelete.ids.length }))}
+            </span>
+            {pendingDelete && <button type="button" onClick={(event) => { event.stopPropagation(); undoDelete(); }}>{t("common.undo")}</button>}
+          </div>
+        )}
+        {menu && <ContextMenu x={menu.x} y={menu.y} items={menu.items} onClose={closeMenu} />}
+        {preview?.blobHash && (
+          <div className={styles.preview} role="dialog" aria-modal="true" aria-label={t("menu.preview")} onMouseDown={() => setPreview(null)}>
+            <img src={blobUrl("preview", preview.blobHash)} alt="" />
+            <div className={styles.previewMeta}>
+              {preview.width}×{preview.height} · {t("flyout.previewClose")}
+            </div>
+            <button ref={previewRef} type="button" onClick={() => setPreview(null)}>{t("flyout.close")}</button>
+          </div>
+        )}
+      </div>
+      {hoverImage && !menu && !preview && (
+        <div
+          className={styles.hoverPreview}
+          data-image-hover-preview=""
+          data-image-hover-source={hoverImage.id}
+          aria-hidden="true"
+          style={{ left: hoverImage.left, top: hoverImage.top, width: hoverImage.width, height: hoverImage.height }}
+        >
+          <img src={hoverImage.src} alt="" draggable={false} onError={cancelImageHover} />
+        </div>
+      )}
+    </main>
+  );
+}

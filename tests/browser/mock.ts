@@ -1,0 +1,435 @@
+import { expect, type Page } from "@playwright/test";
+
+/** Implements the installed @tauri-apps/api/mocks callback/metadata contract before App loads.
+ * Only the transport and native lifecycle are mocked: App, React, TipTap, CSS and DOM are real.
+ */
+/** Settings > Background: one confirmed "apply to existing notes" (PRD-0.2 D-02). */
+export async function applyToExisting(page: Page, parts: ("Color" | "Background image" | "Paper opacity" | "Transparent mode")[]) {
+  await page.getByRole("button", { name: "Apply to existing notes…", exact: true }).click();
+  const panel = applyPanel(page);
+  for (const part of parts) await panel.getByRole("checkbox", { name: part, exact: true }).check();
+  await expect(panel.getByText("1 note will change.", { exact: false })).toBeVisible();
+  await panel.getByRole("button", { name: "Apply", exact: true }).click();
+}
+
+export const applyPanel = (page: Page) => page.getByRole("group", { name: "What to change", exact: true });
+
+/** Settings: opens the "Advanced settings (n)" fold of the section on screen, in any language;
+ * no-op when it is already open. Its rows are mounted only while the fold is open. */
+export async function openAdvancedSettings(page: Page) {
+  const fold = page.locator('main details[class*="_advanced_"]');
+  if (!(await fold.evaluate((element) => (element as HTMLDetailsElement).open))) await fold.locator(":scope > summary").click();
+  await expect(fold.locator(':scope > [class*="_card_"]')).toBeVisible();
+}
+
+/** A change made to the note from another window (its settings popup, the library): the mock
+ * stores the patch and emits `note://changed`, as the backend does. Use it on a `note-1` page. */
+export const patchNote = (page: Page, patch: Record<string, unknown>) =>
+  page.evaluate((patch) => (window as any).__TAURI_INTERNALS__.invoke("note_patch", { id: 1, patch }), patch);
+
+/** The note header's Settings button (English). */
+export const noteSettingsButton = (page: Page) =>
+  page.getByRole("button", { name: "Settings for this note (colour, background, placement)", exact: true });
+
+/** The note header's button that opens the note library (English). Not drawn on the narrowest notes. */
+export const noteLibraryButton = (page: Page) =>
+  page.getByRole("button", { name: "Open the note library (all notes, hidden notes)", exact: true });
+
+/** The settings popup (`notepanel-1`): opens its "More" fold; no-op when it is already open. */
+export async function openPanelMore(page: Page) {
+  const more = page.locator('[data-note-panel] button[aria-controls="np-more"]');
+  if ((await more.getAttribute("aria-expanded")) !== "true") await more.click();
+  await expect(page.locator("#np-more")).toBeVisible();
+}
+
+/** Holds every later call of `cmd` before it reaches the mock, until `releaseCommand`. */
+export const holdCommand = (page: Page, cmd: string) => page.evaluate((cmd) => {
+  const target = window as any;
+  target.__held ??= {};
+  if (target.__held[cmd]) { target.__held[cmd].hold = true; return; }
+  const state = target.__held[cmd] = { hold: true, pending: [] as (() => void)[] };
+  const invoke = target.__TAURI_INTERNALS__.invoke.bind(target.__TAURI_INTERNALS__);
+  target.__TAURI_INTERNALS__.invoke = async (name: string, args: any = {}) => {
+    if (name === cmd && state.hold) await new Promise<void>((resolve) => state.pending.push(resolve));
+    return invoke(name, args);
+  };
+}, cmd);
+export const heldCommands = (page: Page, cmd: string) => page.evaluate((cmd) => (window as any).__held?.[cmd]?.pending.length ?? 0, cmd);
+export const releaseCommand = (page: Page, cmd: string) => page.evaluate((cmd) => {
+  const state = (window as any).__held[cmd];
+  state.hold = false;
+  state.pending.splice(0).forEach((resolve: () => void) => resolve());
+}, cmd);
+
+export async function openApp(page: Page, label: "flyout" | "settings" | "library" | "note-1" | "notepanel-1" | "welcome", options: {
+  items?: { id?: number; path?: string; label?: string; missing?: boolean }[];
+  theme?: string; mode?: "light" | "dark"; fontSize?: number;
+  draft?: object; nativeDraft?: object; localAfter?: number | null;
+  checkpoint?: string; draftRead?: string; save?: string;
+  note?: object; notes?: object[]; settings?: object; clips?: object[]; generation?: string;
+  holdNoteReads?: boolean; holdSettingsReads?: boolean; holdSurface?: boolean;
+  waitForNoteReady?: boolean; failSurfaceTimes?: number;
+  waitForView?: boolean;
+  emitNoteSaveEvents?: boolean;
+} = {}) {
+  await page.addInitScript(({ label, options }) => {
+    const target = window as any;
+    target.__PEBBLE_NOTE_GENERATION__ = options.generation ?? "42";
+    let sequence = 0;
+    const callbacks = new Map<number, (event: any) => void>();
+    const listeners = new Map<string, Set<number>>();
+    const ack = new Map<number, (success: boolean) => void>();
+    const empty = JSON.stringify({ type: "doc", content: [{ type: "paragraph" }] });
+    const note = { id: 1, title: "", doc: empty, contentText: "", contentMd: "", images: [], imageCount: 0, color: "yellow", alwaysOnTop: false, visible: true, deletedAt: null, createdAt: 1, updatedAt: 1, bgHash: null as string | null, bgChoices: [] as string[], bgTint: 82, bgBlur: false, bgPos: 50 };
+    Object.assign(note, options.note);
+    if (note.bgHash && !Object.prototype.hasOwnProperty.call(options.note ?? {}, "bgChoices")) note.bgChoices = [note.bgHash];
+    const settings = { autostart: false, theme: options.theme ?? "fluent", mode: options.mode ?? "light", fontSize: options.fontSize ?? 13, windowMica: false, micaSupported: false, noteTitleAlwaysVisible: false, noteSnap: true, language: "en", resolvedLanguage: "en", systemLanguage: "en", retentionDays: 3, maxItems: 5000, captureImages: true, excludedApps: [] };
+    Object.assign(settings, options.settings);
+    const health = { queuedItems: 2, queuedBytes: 1024, maxQueuedItems: 32, maxQueuedBytes: 67108864, skippedCount: 3, failedCount: 1, workerRestarts: 1, lastSuccessAt: 1000, lastErrorCode: "queue_overloaded", workerRunning: true };
+    const clip = (id: number, preview: string) => ({ id, preview, kind: "text", blobHash: null, width: null, height: null, isCapture: false, originUrl: null, sourceExe: "Editor.exe", sourceTitle: null, pinned: false, copyCount: 1, useCount: 0, byteSize: 10, createdAt: 1, lastUsedAt: 1, hasHtml: false });
+    // Unspecified timestamps preserve a fixture's intended presentation order.
+    const clips = options.clips?.map((item, index, all) => ({ ...clip(index + 1, `Clip ${index + 1}`), lastUsedAt: all.length - index, ...item }));
+    const mock = target.__mock = {
+      calls: [] as { cmd: string; args: any }[], settings, note, health, clips,
+      notes: options.notes?.map((entry, index) => ({ ...note, id: index + 1, title: `Note ${index + 1}`, ...entry })),
+      bulk: "ok", bulkFailures: [] as number[], pendingBulk: [] as (() => void)[], pinMany: "ok",
+      saveZip: "ok", pendingZip: [] as (() => void)[],
+      save: options.save ?? "ok", hidden: false, pendingSaves: [] as (() => void)[],
+      checkpoint: options.checkpoint ?? "ok", draftRead: options.draftRead ?? "ok",
+      nativeDraft: options.nativeDraft ? { draft: options.nativeDraft, session: "previous-renderer", revision: 1, fingerprint: "persisted" } : null as any,
+      localAfter: options.localAfter === undefined ? 0 : options.localAfter,
+      draftSession: "", draftRevision: 0, pendingDrafts: [] as (() => void)[],
+      holdAcks: false, pendingAcks: [] as { request: number; reject: (error: Error) => void }[],
+      upload: "ok", pendingUploads: [] as (() => void)[], copyPath: "ok",
+      pendingLists: [] as { query: any; resolve: (rows: any[]) => void }[], holdLists: false,
+      holdSettings: false, pendingSettings: [] as (() => void)[],
+      holdSettingsReads: options.holdSettingsReads ?? false, pendingSettingsReads: [] as (() => void)[],
+      holdNoteReads: options.holdNoteReads ?? false, pendingNoteReads: [] as (() => void)[],
+      holdSurface: options.holdSurface ?? false, pendingSurfaces: [] as (() => void)[],
+      failSurfaceTimes: options.failSurfaceTimes ?? 0,
+      surfaces: [] as any[], appliedSurfaces: [] as any[],
+      deskPin: "ok", itemPick: "ok",
+      items: (options.items ?? []).map((item, index) => ({ id: index + 1, path: `C:\\Items\\item${index + 1}`, label: `Item ${index + 1}`, missing: false, ...item })),
+      apply: "ok", pendingApplies: [] as (() => void)[],
+      matchSize: "matched",
+      /** The note settings popup: open state, and the sizes its page reported. */
+      panelOpen: label === "notepanel-1", panelFits: [] as { width: number; height: number }[], clipboard: null as string | null,
+      emit(event: string, payload: unknown) { for (const id of listeners.get(event) ?? []) callbacks.get(id)?.({ event, payload, id }); },
+      releaseSaves() { mock.save = "ok"; mock.pendingSaves.splice(0).forEach((resolve) => resolve()); },
+      releaseDrafts() { mock.checkpoint = "ok"; mock.pendingDrafts.splice(0).forEach((resolve) => resolve()); },
+      releaseNoteReads() { mock.holdNoteReads = false; mock.pendingNoteReads.splice(0).forEach((resolve) => resolve()); },
+      releaseSettingsReads() { mock.holdSettingsReads = false; mock.pendingSettingsReads.splice(0).forEach((resolve) => resolve()); },
+      releaseSurfaces() { mock.holdSurface = false; mock.pendingSurfaces.splice(0).forEach((resolve) => resolve()); },
+    };
+    if (options.draft) localStorage.setItem("pn.note.draft.1", JSON.stringify(options.draft));
+    target.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener(_event: string, id: number) { callbacks.delete(id); } };
+    target.__TAURI_INTERNALS__ = {
+      metadata: { currentWindow: { label }, currentWebview: { windowLabel: label, label } },
+      transformCallback(callback: (event: any) => void) { const id = ++sequence; callbacks.set(id, callback); return id; },
+      unregisterCallback(id: number) { callbacks.delete(id); },
+      runCallback(id: number, event: any) { callbacks.get(id)?.(event); },
+      async invoke(cmd: string, args: any = {}) {
+        mock.calls.push({ cmd, args });
+        if (cmd === "plugin:event|listen") {
+          if (!listeners.has(args.event)) listeners.set(args.event, new Set());
+          listeners.get(args.event)!.add(args.handler);
+          return args.handler;
+        }
+        if (cmd === "plugin:event|unlisten") { listeners.get(args.event)?.delete(args.eventId ?? args.id); return; }
+        if (cmd === "plugin:event|emit") { mock.emit(args.event, args.payload); return; }
+        if (cmd === "settings_get_all") {
+          const result = { ...settings };
+          if (mock.holdSettingsReads) await new Promise<void>((resolve) => mock.pendingSettingsReads.push(resolve));
+          return result;
+        }
+        if (cmd === "autostart_refresh" || cmd === "autostart_set") {
+          const startup = settings as any;
+          if (cmd === "autostart_set") {
+            startup.autostart = args.enabled;
+            startup.autostartError = null;
+            startup.autostartBusy = false;
+            startup.autostartRevision = (startup.autostartRevision ?? 0) + 1;
+          }
+          const status = { autostart: startup.autostart, autostartError: startup.autostartError ?? null,
+            autostartBusy: startup.autostartBusy ?? false, autostartRevision: startup.autostartRevision ?? 0 };
+          mock.emit("autostart://changed", status);
+          return status;
+        }
+        if (cmd === "note_surface_ready") {
+          const surface = document.querySelector<HTMLElement>("[data-note-surface]");
+          mock.surfaces.push({
+            args, background: surface ? getComputedStyle(surface).backgroundColor : null,
+            title: surface?.querySelector<HTMLInputElement>("input")?.value ?? null,
+            skin: document.documentElement.dataset.skin ?? null,
+            theme: document.documentElement.dataset.theme ?? null,
+            alert: surface?.querySelector('[role="alert"]')?.textContent ?? null,
+            editable: surface?.querySelector(".tiptap")?.getAttribute("contenteditable") ?? null,
+          });
+          if (mock.failSurfaceTimes > 0) {
+            mock.failSurfaceTimes--;
+            throw new Error("injected_surface_error");
+          }
+          if (mock.holdSurface) await new Promise<void>((resolve) => mock.pendingSurfaces.push(resolve));
+          mock.appliedSurfaces.push(args);
+          return;
+        }
+        if (cmd === "note_panel_toggle") {
+          mock.panelOpen = args.open ?? !mock.panelOpen;
+          mock.emit("notepanel://state", { id: args.id, open: mock.panelOpen });
+          return mock.panelOpen;
+        }
+        if (cmd === "note_panel_fit") { mock.panelFits.push({ width: args.width, height: args.height }); return; }
+        if (cmd === "note_panel_close") { mock.panelOpen = false; return; }
+        if (cmd === "note_desk_attach" || cmd === "note_desk_detach") {
+          if (mock.deskPin === "fail") throw new Error("injected_desk_pin_error");
+          (note as any).desk = cmd === "note_desk_attach";
+          if ((note as any).desk) note.alwaysOnTop = false;
+          mock.emit("note://changed", { id: note.id });
+          return;
+        }
+        if (cmd === "note_items_list") return mock.items.map((item) => ({ ...item }));
+        if (cmd === "note_items_pick") {
+          if (mock.itemPick === "cancel") return mock.items.map((item) => ({ ...item }));
+          if (mock.itemPick === "full") throw new Error("A note can hold up to 60 icons.");
+          const picked = args.folders ? "C:\\Projects\\Site" : "C:\\Tools\\Editor.lnk";
+          mock.items.push({ id: mock.items.reduce((max, item) => Math.max(max, item.id), 0) + 1, path: picked,
+            label: args.folders ? "Site" : "Editor", missing: false });
+          mock.emit("note://items", { id: args.id });
+          return mock.items.map((item) => ({ ...item }));
+        }
+        if (cmd === "note_item_open" || cmd === "note_item_reveal") {
+          if (mock.items.find((item) => item.id === args.itemId)?.missing) throw new Error("The registered file or folder can't be found.");
+          return;
+        }
+        if (cmd === "note_item_remove") {
+          mock.items.splice(mock.items.findIndex((item) => item.id === args.itemId), 1);
+          mock.emit("note://items", { id: note.id });
+          return;
+        }
+        if (cmd === "note_item_move") {
+          const [moved] = mock.items.splice(mock.items.findIndex((item) => item.id === args.itemId), 1);
+          mock.items.splice(args.index, 0, moved);
+          mock.emit("note://items", { id: note.id });
+          return;
+        }
+        if (cmd === "note_item_icon") {
+          if (mock.items.find((item) => item.id === args.itemId)?.missing) throw new Error("shell icon: not found");
+          // A 1x1 transparent PNG, as raw bytes like the backend's binary response.
+          const png = atob("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==");
+          return Uint8Array.from(png, (char) => char.charCodeAt(0)).buffer;
+        }
+        if (cmd === "settings_update") {
+          Object.assign(settings, args.patch);
+          if (args.patch.clearDefaultNoteBg) {
+            (settings as any).defaultNoteBg = null;
+            (settings as any).defaultNoteBgChoices = [];
+          }
+          if (args.patch.clearCustomAppIcon) (settings as any).customAppIcon = null;
+          const result = { ...settings }; mock.emit("settings://changed", result);
+          if (mock.holdSettings) await new Promise<void>((resolve) => mock.pendingSettings.push(resolve));
+          return result;
+        }
+        if (cmd === "settings_remove_background") {
+          const s = settings as any;
+          s.noteBackgrounds = (s.noteBackgrounds ?? []).filter((h: string) => h !== args.hash);
+          const choices = (s.defaultNoteBgChoices?.length ? s.defaultNoteBgChoices : (s.defaultNoteBg ? [s.defaultNoteBg.hash] : []))
+            .filter((h: string) => h !== args.hash);
+          s.defaultNoteBgChoices = choices;
+          s.defaultNoteBg = choices.length
+            ? { ...(s.defaultNoteBg ?? { tint: 64, blur: false, pos: 50 }), hash: s.defaultNoteBg && choices.includes(s.defaultNoteBg.hash) ? s.defaultNoteBg.hash : choices[0] }
+            : null;
+          const result = { ...settings }; mock.emit("settings://changed", result);
+          if (mock.holdSettings) await new Promise<void>((resolve) => mock.pendingSettings.push(resolve));
+          return result;
+        }
+        if (["notes_apply_background_all", "notes_apply_color_all", "notes_apply_transparency_all"].includes(cmd)) {
+          if (mock.apply === "fail") throw new Error("injected_apply_error");
+          if (mock.apply === "hold") await new Promise<void>((resolve) => mock.pendingApplies.push(resolve));
+          // A locked note keeps its appearance; the new-note defaults still change.
+          const locked = Boolean((note as any).bgLocked);
+          if (cmd === "notes_apply_background_all") {
+            const choices = args.choices ?? (args.background ? [args.background.hash] : []);
+            // Membership is deterministic here; native tests exercise random selection.
+            if (!locked) Object.assign(note, { bgHash: choices[0] ?? null, bgChoices: [...choices], bgTint: args.background?.tint ?? 82, bgBlur: args.background?.blur ?? false, bgPos: args.background?.pos ?? 50 });
+            (settings as any).defaultNoteBg = args.background;
+            (settings as any).defaultNoteBgChoices = [...choices];
+          } else if (cmd === "notes_apply_color_all") { if (!locked) note.color = args.color; (settings as any).defaultNoteColor = args.color; }
+          else { if (!locked) (note as any).bgTransparent = args.transparent; (settings as any).defaultNoteTransparent = args.transparent; }
+          if (!locked) mock.emit("note://changed", { id: 1 });
+          mock.emit("note://changed", { id: 0 });
+          mock.emit("settings://changed", { ...settings });
+          return locked ? 0 : 1;
+        }
+        if (cmd === "notes_count_active") return (note as any).bgLocked ? 0 : 1;
+        if (cmd === "app_info") return { version: "test", dataDir: "Temporary mock profile", capturePaused: false };
+        if (cmd === "plugin:window|is_visible") return !mock.hidden;
+        if (cmd === "shortcuts_get") return [{ action: "flyout", accelerator: "Ctrl+Shift+V" }, { action: "newNote", accelerator: "Ctrl+Shift+M" }, { action: "toggleNotes", accelerator: "Ctrl+Shift+H" }];
+        if (cmd === "capture_health") return { ...health };
+        if (cmd === "data_backups") return [];
+        if (cmd === "data_storage_usage") return {
+          root: "Temporary mock profile", measuredAtMs: 1000, durationMs: 1,
+          totalBytes: "0", fileCount: 0, complete: true, failed: 0, skipped: 0, limitReached: false, excludedWebViewData: true,
+          categories: ["database", "originals", "thumbnails", "previews", "backups", "drafts", "logs", "other"]
+            .map((category) => ({ category, bytes: "0", files: 0, failed: 0, skipped: 0, complete: true })),
+        };
+        if (cmd === "data_backup_status") return { lastSuccessMs: 1000, lastSuccessName: "test.db", lastFailureMs: 500, lastError: null };
+        if (cmd === "data_export") return { notes: 1, clips: 2, images: 3, missingImages: 4 };
+        if (cmd === "notes_all_hidden" || cmd === "flyout_pinned") return false;
+        if (cmd === "note_get") {
+          const result = { ...note };
+          if (mock.holdNoteReads) await new Promise<void>((resolve) => mock.pendingNoteReads.push(resolve));
+          return result;
+        }
+        if (cmd === "note_draft_get") {
+          if (mock.draftRead === "fail") throw new Error("injected_draft_read_error");
+          if (mock.draftSession !== args.session) mock.draftRevision = 0;
+          mock.draftSession = args.session;
+          return { checkpoint: mock.nativeDraft, localAfter: mock.localAfter };
+        }
+        if (cmd === "note_draft_put") {
+          if (mock.checkpoint === "fail") throw new Error("injected_journal_error");
+          if (mock.checkpoint === "hold") await new Promise<void>((resolve) => mock.pendingDrafts.push(resolve));
+          if (mock.draftSession !== args.session || args.revision < mock.draftRevision) throw new Error("stale_draft");
+          mock.draftRevision = args.revision;
+          mock.nativeDraft = { draft: args.draft, session: args.session, revision: args.revision, fingerprint: `mock-${args.revision}` };
+          return { fingerprint: mock.nativeDraft.fingerprint };
+        }
+        if (cmd === "note_patch") {
+          Object.assign(note, args.patch);
+          // Keeping a note on top takes it off the desktop pin, as in the backend.
+          if (args.patch.alwaysOnTop) (note as any).desk = false;
+          if (Object.prototype.hasOwnProperty.call(args.patch, "background")) {
+            note.bgHash = args.patch.background || null;
+            note.bgChoices = note.bgHash ? [note.bgHash] : [];
+          }
+          if (Object.prototype.hasOwnProperty.call(args.patch, "backgroundChoices")) {
+            note.bgChoices = [...args.patch.backgroundChoices];
+            note.bgHash = note.bgChoices[0] ?? null;
+          }
+          mock.emit("note://changed", { id: note.id });
+          return { ...note };
+        }
+        // The single mock note is never hidden, so the "hidden" filter is empty.
+        if (cmd === "notes_page") {
+          if (!mock.notes) return { items: args.filter === "hidden" ? [] : [{ ...note, title: "Active note" }], nextOffset: null };
+          const rows = mock.notes.filter((entry) => (args.filter === "trash" ? entry.deletedAt !== null : entry.deletedAt === null)
+            && (args.filter !== "hidden" || !entry.visible) && (args.filter !== "desktop" || entry.visible)
+            && entry.title.toLowerCase().includes((args.query ?? "").toLowerCase()));
+          return { items: rows.slice(args.offset, args.offset + args.limit), nextOffset: args.offset + args.limit < rows.length ? args.offset + args.limit : null };
+        }
+        if (cmd === "notes_trash_ids") return (mock.notes ?? []).filter((entry) => entry.deletedAt !== null).map((entry) => entry.id);
+        if (cmd === "notes_bulk") {
+          if (mock.bulk === "hold") await new Promise<void>((resolve) => mock.pendingBulk.push(resolve));
+          if (mock.bulk === "fail") throw new Error("injected_batch_save_error");
+          const completed: number[] = [], failed: { id: number; error: string }[] = [];
+          for (const id of args.ids) {
+            const entry = mock.notes?.find((entry) => entry.id === id);
+            if (!entry || mock.bulkFailures.includes(id) || (entry.deletedAt !== null) !== ["restore", "purge"].includes(args.action)) {
+              failed.push({ id, error: "injected_note_failure" }); continue;
+            }
+            if (args.action === "purge") mock.notes = mock.notes?.filter((entry) => entry.id !== id);
+            if (args.action === "trash") { entry.deletedAt = Date.now() as any; entry.visible = false; }
+            if (args.action === "restore") { entry.deletedAt = null; entry.visible = false; }
+            if (args.action === "hide") entry.visible = false;
+            if (args.action === "show") entry.visible = true;
+            completed.push(id);
+          }
+          mock.emit("note://changed", { id: 0 });
+          return { completed, failed };
+        }
+        if (cmd === "clips_stats") return { total: clips?.length ?? 2, retentionDays: 3, capturePaused: false };
+        if (cmd === "clips_list") {
+          if (mock.holdLists) return new Promise((resolve) => mock.pendingLists.push({ query: args.query, resolve }));
+          if (clips) {
+            const rows = clips.filter((item) => {
+              const tab = args.query.tab;
+              const included = tab === "pinned" ? item.pinned
+                : tab === "text" ? ["text", "email", "color", "code"].includes(item.kind)
+                : tab === "image" ? item.kind === "image" || (item.kind === "files" && !!item.blobHash)
+                : tab === "link" ? item.kind === "link"
+                : tab === "code" ? item.kind === "code" : true;
+              const searchable = [item.preview, item.sourceExe, item.sourceTitle, item.originUrl].join(" ").toLowerCase();
+              return included && (!args.query.pinnedOnly || item.pinned)
+                && String(args.query.query ?? "").toLowerCase().split(/\s+/).every((token) => searchable.includes(token));
+            }).sort((a, b) => b.lastUsedAt - a.lastUsedAt || b.id - a.id);
+            return rows.slice(args.query.offset, args.query.offset + args.query.limit);
+          }
+          return args.query.offset || args.query.pinnedOnly || args.query.tab === "pinned" ? [] : [{ ...clip(1, args.query.query || "First clip"), lastUsedAt: 2 }, clip(2, "Second clip")];
+        }
+        if (cmd === "clip_pin" && clips) {
+          const item = clips.find((item) => item.id === args.id);
+          if (item) item.pinned = args.pinned;
+          mock.emit("clip://updated", { id: args.id });
+          return;
+        }
+        if (cmd === "clips_pin_many") {
+          if (mock.pinMany === "fail") throw new Error("injected_pin_many_error");
+          clips?.forEach((item) => { if (args.ids.includes(item.id)) item.pinned = args.pinned; });
+          mock.emit("clip://updated", { ids: args.ids });
+          return;
+        }
+        if (cmd === "clips_save_zip") {
+          if (mock.saveZip === "hold") await new Promise<void>((resolve) => mock.pendingZip.push(resolve));
+          if (mock.saveZip === "fail") throw new Error("injected_zip_write_error");
+          return mock.saveZip === "cancel" ? null : "C:/Downloads/PebbleNote-clips.zip";
+        }
+        if (cmd === "note_save") {
+          if (mock.save === "fail") throw new Error("injected_disk_error");
+          if (mock.save === "hold") await new Promise<void>((resolve) => mock.pendingSaves.push(resolve));
+          Object.assign(note, { title: args.title, doc: args.doc, contentText: args.contentText, contentMd: args.contentMd, updatedAt: Date.now() });
+          const draft = mock.nativeDraft?.draft;
+          if (draft && draft.title === args.title && draft.doc === args.doc && draft.text === args.contentText && draft.markdown === args.contentMd && JSON.stringify([...draft.blobs].sort()) === JSON.stringify([...args.blobHashes].sort())) {
+            mock.localAfter = draft.at;
+            mock.nativeDraft = null;
+          }
+          if (options.emitNoteSaveEvents) mock.emit("note://changed", { id: note.id });
+          return;
+        }
+        if (cmd === "note_flush_ack") {
+          if (mock.holdAcks) await new Promise((_resolve, reject) => mock.pendingAcks.push({ request: args.request, reject }));
+          ack.get(args.request)?.(args.success); return;
+        }
+        if (cmd === "blob_put") {
+          if (mock.upload === "fail") throw new Error("injected_image_error");
+          if (mock.upload === "hold") await new Promise<void>((resolve) => mock.pendingUploads.push(resolve));
+          return { hash: "a".repeat(64), url: `http://mmblob.localhost/orig/${"a".repeat(64)}` };
+        }
+        if (cmd === "note_hide" || cmd === "note_delete") {
+          // The popup has no editor to flush; the note window answers that in the app.
+          if (label === "notepanel-1") { mock.hidden = true; Object.assign(note, cmd === "note_hide" ? { visible: false } : { deletedAt: 1 }); return; }
+          const request = ++sequence;
+          const completed = new Promise<boolean>((resolve) => ack.set(request, resolve));
+          mock.emit("note://flush", { id: 1, request });
+          if (!await completed) throw new Error("save_not_confirmed");
+          mock.hidden = true;
+          return;
+        }
+        if (cmd === "note_match_neighbor_size") {
+          if (mock.matchSize === "fail") throw new Error("injected_match_size_error");
+          return mock.matchSize;
+        }
+        if (cmd === "clip_paste" || cmd === "clip_paste_plain") return true;
+        if (cmd === "clip_copy_path") {
+          if (mock.copyPath === "fail") throw new Error("injected_copy_path_error");
+          return;
+        }
+        if (cmd === "flyout_hide") { mock.hidden = true; return; }
+        if (cmd === "flyout_set_pinned") return args.pinned;
+        if (cmd === "capture_set_paused") { mock.emit("capture://paused", { paused: args.paused }); return; }
+        return null;
+      },
+    };
+  }, { label, options });
+  await page.goto("/");
+  if (options.waitForView === false) return;
+  if (label === "note-1") {
+    await expect(page.locator(".tiptap")).toBeVisible();
+    if (options.waitForNoteReady !== false && options.draftRead !== "fail" && !options.holdNoteReads) {
+      await expect(page.locator(".tiptap")).toHaveAttribute("contenteditable", "true");
+    }
+  }
+  if (label === "notepanel-1") await expect(page.locator("[data-note-panel] h1")).toBeVisible();
+  if (label === "flyout") await expect(page.getByRole("combobox")).toBeVisible();
+  if (label === "settings") await expect(page.getByRole("heading", { name: "Display & text", exact: true })).toBeVisible();
+  if (label === "welcome") await expect(page.getByRole("heading", { level: 1 })).toBeVisible();
+}

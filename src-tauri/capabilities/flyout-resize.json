@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "flyout-resize",
+  "description": "Allow the clipboard flyout to resize from its custom window edges",
+  "windows": ["flyout"],
+  "permissions": ["core:window:allow-start-resize-dragging"]
+}

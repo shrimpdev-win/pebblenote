@@ -1,0 +1,14 @@
+/* A row of the settings card it sits in: that card draws the frame. */
+.root { min-width: 0; }
+.header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 12px; }
+.header h3 { margin: 0; font-size: 13px; font-weight: 400; }
+.header button:disabled { opacity: .55; cursor: wait; }
+.hint { margin: 7px 0 0; color: var(--sub); font-size: 12px; line-height: 1.5; overflow-wrap: anywhere; }
+.list { margin: 10px 0 0; }
+.list > div { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 2px 14px; padding: 4px 0; }
+.list dt { min-width: 0; overflow-wrap: anywhere; }
+.list dd { margin: 0 0 0 auto; max-width: 100%; overflow-wrap: anywhere; text-align: right; font-variant-numeric: tabular-nums; }
+.list dt small { display: block; color: var(--danger-text); font-size: 11px; }
+.total { margin-bottom: 4px; border-bottom: 1px solid var(--line); font-weight: 600; }
+.error { margin: 8px 0 0; color: var(--danger-text); font-size: 12px; line-height: 1.5; overflow-wrap: anywhere; }
+.error small { display: block; }

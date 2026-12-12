@@ -1,0 +1,171 @@
+/*
+ * Design themes from design/0x-*.html, applied with <html data-skin="...">.
+ * Fluent (01) is the default token set in tokens.css. Each skin defines the full token set,
+ * so it is independent of the OS light/dark preference.
+ */
+
+/* 02 · Paper Desk — analog paper, post-it notes, hard paper shadows */
+:root[data-skin="paper"] {
+  --accent: #a43b29;
+  --on-accent: #ffffff;
+  --danger-text: #b42318;
+  --accent-soft: rgba(200, 85, 61, 0.12);
+  --text: #2f2a24;
+  --sub: #655b4d;
+  --line: #e6dccb;
+  --line-strong: #cdbfa8;
+  --panel: #fbf7ee;
+  --panel-solid: #fbf7ee;
+  --panel-bg: #fbf7ee;
+  --panel-border: #d8ccb6;
+  --card: #fffdf8;
+  --input-bg: #ffffff;
+  --hover: rgba(47, 42, 36, 0.06);
+  --code-bg: #f3ecdf;
+  --kbd-border: #d8ccb6;
+  --window-bg: repeating-linear-gradient(90deg, rgba(0, 0, 0, 0.02) 0 2px, transparent 2px 9px), #e9dcc4;
+  --radius-panel: 4px;
+  --radius-card: 2px;
+  --radius-btn: 3px;
+  --shadow-panel: 5px 6px 0 rgba(0, 0, 0, 0.16);
+  --shadow-card: 1px 2px 0 rgba(0, 0, 0, 0.08);
+  --font-note: "Ink Free", "Segoe Print", "Malgun Gothic", sans-serif;
+  --note-text: #2f2a24;
+  --note-yellow: #fdeb8b; --note-yellow-bar: #f5d94f;
+  --note-blue: #c3e3ff;   --note-blue-bar: #a3d1fa;
+  --note-pink: #ffc8dd;   --note-pink-bar: #ffadcc;
+  --note-green: #c7eba5;  --note-green-bar: #aedd86;
+  --note-purple: #dcc8ff; --note-purple-bar: #c9adff;
+  --note-gray: #ece6da;   --note-gray-bar: #d8cfbf;
+  --warn-bg: rgba(255, 184, 0, 0.18);
+  --warn-text: #7a4d00;
+  color-scheme: light;
+}
+
+/* 03 · Terminal Neon — keyboard-first dark UI with neon accents */
+:root[data-skin="neon"] {
+  --accent: #3df5a7;
+  --on-accent: #11151d;
+  --danger-text: #ff9b96;
+  --accent-soft: rgba(61, 245, 167, 0.14);
+  --text: #d7dce5;
+  --sub: #a1adbf;
+  --line: #232a37;
+  --line-strong: #33405a;
+  --panel: rgba(17, 21, 29, 0.97);
+  --panel-solid: #11151d;
+  --panel-bg: rgba(17, 21, 29, 0.98);
+  --panel-border: #2a3344;
+  --card: #161b25;
+  --input-bg: #0b0e14;
+  --hover: rgba(61, 245, 167, 0.07);
+  --code-bg: #0b0e14;
+  --kbd-border: #2c3546;
+  --window-bg: radial-gradient(900px 500px at 50% 0%, #142033, transparent 70%), #0b0e14;
+  --radius-panel: 12px;
+  --radius-card: 6px;
+  --radius-btn: 5px;
+  --shadow-panel: 0 0 0 1px rgba(61, 245, 167, 0.12), 0 14px 34px rgba(0, 0, 0, 0.6);
+  --shadow-card: none;
+  --font-note: "Cascadia Code", Consolas, "Malgun Gothic", monospace;
+  --note-text: #d7dce5;
+  --note-muted: #a1adbf;
+  --note-link: #79baff;
+  --note-yellow: #1d1b12; --note-yellow-bar: #ffc857;
+  --note-blue: #111a24;   --note-blue-bar: #4cc9ff;
+  --note-pink: #1f121a;   --note-pink-bar: #ff5fa2;
+  --note-green: #10201a;  --note-green-bar: #3df5a7;
+  --note-purple: #17142a; --note-purple-bar: #a78bfa;
+  --note-gray: #161b25;   --note-gray-bar: #6b7587;
+  --warn-bg: rgba(255, 184, 0, 0.14);
+  --warn-text: #ffd27a;
+  color-scheme: dark;
+}
+
+/* 04 · Aurora Glass — aurora gradients with frosted-glass panels */
+:root[data-skin="aurora"] {
+  --accent: #ffffff;
+  --on-accent: #302350;
+  --danger-text: #ff9b96;
+  --accent-soft: rgba(255, 255, 255, 0.26);
+  --text: #ffffff;
+  --sub: #d9d3e8;
+  --line: rgba(255, 255, 255, 0.22);
+  --line-strong: rgba(255, 255, 255, 0.4);
+  --panel: #302350;
+  --panel-solid: #302350;
+  --panel-bg: #302350;
+  --panel-border: rgba(255, 255, 255, 0.38);
+  --card: #3b2b63;
+  --input-bg: #25183f;
+  --hover: rgba(255, 255, 255, 0.14);
+  --code-bg: rgba(0, 0, 0, 0.2);
+  --kbd-border: rgba(255, 255, 255, 0.42);
+  --window-bg:
+    radial-gradient(700px 500px at 15% 20%, #6c2850 0%, transparent 60%),
+    radial-gradient(800px 600px at 85% 15%, #432d8e 0%, transparent 60%),
+    radial-gradient(900px 600px at 60% 100%, #155265 0%, transparent 60%),
+    #2a1b5c;
+  --radius-panel: 22px;
+  --radius-card: 14px;
+  --radius-btn: 10px;
+  --shadow-panel: 0 18px 44px rgba(20, 10, 60, 0.45), inset 0 1px 0 rgba(255, 255, 255, 0.4);
+  --shadow-card: inset 0 1px 0 rgba(255, 255, 255, 0.18);
+  --note-text: #241b4a;
+  --note-yellow: #fff4c2; --note-yellow-bar: #ffd36e;
+  --note-blue: #dbeafe;   --note-blue-bar: #7fb2ff;
+  --note-pink: #ffe0ef;   --note-pink-bar: #ff7eb3;
+  --note-green: #d9fbe9;  --note-green-bar: #5ee0a5;
+  --note-purple: #ece4ff; --note-purple-bar: #9b7bff;
+  --note-gray: #eef0f5;   --note-gray-bar: #b9bfcc;
+  --warn-bg: rgba(255, 184, 0, 0.14);
+  --warn-text: #ffd27a;
+  color-scheme: dark;
+}
+
+/* 05 · Bold Pop — neo-brutalism: thick black lines, hard shadows, primary colors */
+:root[data-skin="pop"] {
+  --accent: #111111;
+  --on-accent: #ffffff;
+  --danger-text: #b42318;
+  --accent-soft: #ffe14d;
+  --text: #111111;
+  --sub: #3a3a3a;
+  --line: #111111;
+  --line-strong: #111111;
+  --panel: #ffffff;
+  --panel-solid: #ffffff;
+  --panel-bg: #ffffff;
+  --panel-border: #111111;
+  --card: #ffffff;
+  --input-bg: #ffffff;
+  --hover: #fff3a6;
+  --code-bg: #f1f1f1;
+  --kbd-border: #111111;
+  --window-bg: radial-gradient(#d8cfbf 1.5px, transparent 1.5px) 0 0 / 22px 22px, #f4efe6;
+  --border-w: 3px;
+  --radius-panel: 0;
+  --radius-card: 0;
+  --radius-btn: 0;
+  --shadow-panel: 6px 6px 0 #111111;
+  --shadow-card: 4px 4px 0 #111111;
+  --note-text: #111111;
+  --note-bar-border: 3px solid #111111;
+  --note-yellow: #ffe14d; --note-yellow-bar: #ffd21f;
+  --note-blue: #5ce1e6;   --note-blue-bar: #2fd0d6;
+  --note-pink: #ff7ab8;   --note-pink-bar: #ff4f9e;
+  --note-green: #8cf27a;  --note-green-bar: #62e24c;
+  --note-purple: #b69cff; --note-purple-bar: #9a78ff;
+  --note-gray: #e5e5e5;   --note-gray-bar: #cfcfcf;
+  --warn-bg: rgba(255, 184, 0, 0.18);
+  --warn-text: #7a4d00;
+  color-scheme: light;
+  font-weight: 500;
+}
+
+/* Native <option> lists keep a readable light background in translucent / dark themes. */
+:root[data-skin="aurora"] option,
+:root[data-skin="neon"] option {
+  color: #1b1b1f;
+  background: #ffffff;
+}

@@ -1,0 +1,20 @@
+.control { display: flex; flex-direction: column; gap: 4px; min-width: 0; width: 100%; }
+.caption { display: flex; justify-content: space-between; gap: 12px; font-size: 12px; }
+.caption output { flex: none; min-width: 4ch; text-align: right; font-variant-numeric: tabular-nums; }
+.control input.range {
+  display: block;
+  width: 100%;
+  min-width: 0;
+  height: 22px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  accent-color: var(--clarity-accent, var(--accent));
+  cursor: pointer;
+}
+.control input.range:disabled { opacity: 0.45; cursor: default; }
+.control input.range:focus-visible { outline: 2px solid var(--clarity-accent, var(--accent)); outline-offset: 2px; }
+.track { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.track span { flex: none; font-size: 12px; opacity: 0.75; }
+.control .track input.range { flex: 1 1 0; width: auto; }

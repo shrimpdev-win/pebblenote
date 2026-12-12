@@ -1,0 +1,492 @@
+.root {
+  /* html/body/#root are 100% tall; 100vh would be scaled again by the root zoom (text size). */
+  height: 100%;
+  display: flex;
+  background: var(--window-bg);
+  color: var(--text);
+}
+.loading { min-height: 100%; padding: 24px; color: var(--sub); background: var(--panel-solid); }
+.icon { flex: none; }
+
+/* Side column: app name + capture status, search, sections, save hint. It sits on the
+   window background; only the cards on the right are raised. */
+.side {
+  /* Narrower in a small window, so the settings keep most of the width. */
+  width: clamp(180px, 31cqw, 224px);
+  flex: none;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 18px 12px 14px 16px;
+}
+.sideHead { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; min-height: 26px; padding: 0 0 0 8px; }
+.brand { font-weight: 700; font-size: 15px; }
+
+/* Capture status, always in view; opens the clipboard history section. */
+.pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 22px;
+  padding: 2px 8px;
+  border: 0;
+  border-radius: 999px;
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  /* Same readable pairing as the selected section: a tint over a solid surface. */
+  background: linear-gradient(var(--accent-soft), var(--accent-soft)), var(--panel-solid);
+  color: var(--accent);
+}
+.pill > span { font-size: 9px; font-weight: 700; }
+.pillPaused { background: linear-gradient(var(--warn-bg), var(--warn-bg)), var(--panel-solid); color: var(--text); }
+.pillPaused > span, .pillStopped > span { font-size: 11px; }
+.pillStopped { background: var(--panel-solid); color: var(--danger-text); box-shadow: inset 0 0 0 1px var(--danger-text); }
+
+.search {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 32px;
+  padding: 0 4px 0 9px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-btn);
+  background: var(--input-bg);
+  color: var(--sub);
+  cursor: text;
+}
+.search input {
+  /* No intrinsic width: the field takes what the box leaves, so the box itself can be narrow. */
+  flex: 1 1 0;
+  width: 0;
+  min-width: 0;
+  height: 30px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: 13px;
+}
+.search input::placeholder { color: var(--sub); opacity: 1; }
+.search input::-webkit-search-cancel-button { display: none; }
+.searchClear {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--sub);
+  cursor: pointer;
+}
+.searchClear:hover { background: var(--hover); color: var(--text); }
+
+.nav { display: flex; flex-direction: column; gap: 4px; min-height: 0; overflow-y: auto; padding: 1px; }
+.nav button {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 36px;
+  padding: 6px 12px;
+  text-align: left;
+  font: inherit;
+  border: 0;
+  border-radius: var(--radius-btn);
+  background: transparent;
+  color: var(--text);
+  cursor: pointer;
+}
+.nav button:hover { background: var(--hover); }
+/* Anchor the translucent highlight to a readable surface over window gradients. */
+.nav button.navOn { background: linear-gradient(var(--accent-soft), var(--accent-soft)), var(--panel-solid); color: var(--accent); font-weight: 600; }
+.nav button.navOn::before { content: ""; position: absolute; left: 0; top: 9px; bottom: 9px; width: 3px; border-radius: 2px; background: currentColor; }
+
+.foot { margin-top: auto; display: flex; flex-direction: column; gap: 4px; padding: 0 4px 0 8px; font-size: 12px; line-height: 1.4; color: var(--sub); }
+.footSaved { display: inline-flex; align-items: center; gap: 5px; color: var(--text); font-weight: 600; }
+.footSaved:empty { display: none; }
+.version { font-size: 11px; }
+
+.main { flex: 1; min-width: 0; min-height: 0; overflow-y: auto; padding: 18px 28px 28px 12px; position: relative; overflow-wrap: anywhere; }
+.main h2 { font-size: 20px; font-weight: 600; line-height: 26px; margin-bottom: 16px; }
+.desc { color: var(--sub); font-size: 12px; line-height: 1.6; margin: 0 0 14px; }
+/* Shortcut clash warnings (PRD-0.2 C-02): informative, not an error state. */
+.conflict { margin: -8px 0 14px; font-size: 12px; line-height: 1.5; color: var(--text); background: var(--warn-bg); border-radius: var(--radius-btn); padding: 8px 12px; }
+.conflict + .conflict { margin-top: -6px; }
+
+/* A group is one card of related rows, optionally under a caption. */
+.group { margin-bottom: 20px; }
+.caption { margin: 0 0 8px 4px; font-size: 12px; font-weight: 600; line-height: 1.4; color: var(--sub); }
+.card {
+  background: var(--panel-solid);
+  border: var(--border-w) solid var(--line);
+  border-radius: var(--radius-card);
+  box-shadow: var(--shadow-card);
+}
+.card > * + * { border-top: 1px solid var(--line); }
+/* Irreversible actions stand apart from ordinary rows. */
+.cardDanger { border-color: color-mix(in srgb, var(--danger-text) 45%, var(--line)); }
+
+.row, .block, .stack {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 20px;
+  min-width: 0;
+  padding: 12px 16px;
+}
+.row { min-height: 54px; }
+.block, .stack { flex-direction: column; flex-wrap: nowrap; align-items: stretch; gap: 10px; padding-top: 14px; padding-bottom: 14px; }
+.stack { gap: 6px; }
+/* A lone action button in a column card keeps its natural width instead of a full-width bar. */
+.block > button, .healthBody > button, .rowBelow > button { align-self: flex-start; }
+.rowLabel { min-width: 0; display: flex; flex-direction: column; gap: 3px; line-height: 1.4; }
+/* The wrapping basis is a row width; column cards size their labels to the text. */
+.row > .rowLabel { flex: 1 1 170px; }
+.rowLabel small, .stack > small { color: var(--sub); font-size: 12px; line-height: 1.5; word-break: normal; overflow-wrap: anywhere; }
+.rowControl { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; min-width: 0; max-width: 100%; }
+.rowControl > * { max-width: 100%; }
+/* Extra content of a row (a status list) spans the card under the label and control. */
+.rowBelow { flex: 1 1 100%; min-width: 0; display: flex; flex-direction: column; gap: 8px; padding: 10px 12px; border-radius: var(--radius-btn); background: var(--hover); }
+.subLabel { font-size: 12px; font-weight: 600; }
+.healthBody { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+/* Marks a result that normally sits inside an "advanced" fold. */
+.tag { display: inline-block; margin-left: 8px; padding: 0 6px; border: 1px solid var(--line-strong); border-radius: 4px; font-size: 11px; font-weight: 600; line-height: 16px; color: var(--sub); vertical-align: 1px; }
+
+/* Rarely needed rows fold away under one line per section. */
+.advanced { margin: 0 0 20px; }
+.advanced > summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  padding: 6px 12px 6px 6px;
+  border-radius: var(--radius-btn);
+  color: var(--sub);
+  font-size: 13px;
+  cursor: pointer;
+  list-style: none;
+}
+.advanced > summary::-webkit-details-marker { display: none; }
+.advanced > summary:hover { background: var(--hover); color: var(--text); }
+.advanced > summary svg { transition: transform 0.15s; }
+.advanced[open] > summary { margin-bottom: 8px; color: var(--text); }
+.advanced[open] > summary svg { transform: rotate(90deg); }
+
+/* Search results */
+.found { font-size: 14px !important; font-weight: 400 !important; color: var(--sub); }
+.empty { display: flex; flex-direction: column; align-items: center; gap: 6px; padding: 56px 16px; text-align: center; color: var(--sub); }
+.empty h2 { margin: 6px 0 0; font-size: 15px; color: var(--text); }
+.empty p { font-size: 12px; line-height: 1.6; }
+
+.main button, .main select, .main input {
+  font: inherit;
+  font-size: 13px;
+  color: var(--text);
+  background: var(--input-bg);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-btn);
+  padding: 5px 12px;
+}
+.main button { cursor: pointer; }
+.main input::placeholder { color: var(--sub); opacity: 1; }
+.main button:hover:not(:disabled) { background: linear-gradient(var(--hover), var(--hover)), var(--input-bg); }
+/* Our colours override the native disabled look, so state it explicitly. A whole-form busy
+   lock (the outer fieldset, a few ms per save) is not dimmed, or every toggle would flicker. */
+.fields:not(:disabled) :is(button, select, input):disabled { opacity: 0.5; cursor: not-allowed; }
+
+.toggleWrap { display: inline-flex; align-items: center; gap: 8px; flex: none; }
+.toggleText { min-width: 1.2em; font-size: 12px; color: var(--sub); text-align: right; }
+.toggle {
+  width: 40px;
+  height: 20px;
+  padding: 0 !important;
+  border-radius: 10px !important;
+  position: relative;
+  background: var(--input-bg);
+}
+.toggle span {
+  position: absolute;
+  top: 3px;
+  left: 3px;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  background: var(--sub);
+  transition: left 0.12s;
+}
+.fields:not(:disabled) .toggle:disabled { opacity: 0.45; cursor: not-allowed !important; }
+.toggleOn { background: var(--accent) !important; border-color: var(--accent) !important; }
+.toggleOn span { left: 23px; background: var(--on-accent); }
+
+.recorder { width: 210px; max-width: 100%; min-width: 0; display: flex; flex-wrap: wrap; gap: 4px; justify-content: center; }
+.recording { border-color: var(--accent) !important; color: var(--accent) !important; }
+.link { border: 0 !important; background: transparent !important; color: var(--accent) !important; }
+.error { width: 100%; color: var(--danger-text); background: var(--panel-solid); font-size: 12px; }
+/* A stopped capture worker is announced above the rows of its section. */
+.banner { margin: 0 0 16px; padding: 10px 14px; border: 1px solid color-mix(in srgb, var(--danger-text) 45%, var(--line)); border-radius: var(--radius-card); line-height: 1.5; }
+
+kbd {
+  font-family: inherit;
+  font-size: 11px;
+  border: 1px solid var(--kbd-border);
+  border-bottom-width: 2px;
+  border-radius: 4px;
+  padding: 0 6px;
+  background: var(--input-bg);
+}
+
+.apps { list-style: none; display: flex; flex-wrap: wrap; gap: 8px; }
+.apps li {
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 4px 4px 12px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  font-size: 12px;
+}
+.apps li button { border: 0 !important; background: transparent !important; padding: 0 6px !important; font-size: 11px !important; }
+.addApp { display: flex; flex-wrap: wrap; gap: 8px; }
+.addApp input { flex: 1 1 140px; min-width: 0; max-width: 100%; }
+
+.confirm { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; font-size: 12px; }
+.danger { background: #d93025 !important; border-color: #d93025 !important; color: #fff !important; }
+.danger:hover:not(:disabled) { background: #b9261c !important; }
+/* Opens a confirmation; the filled red button is kept for the confirming step. */
+.dangerOutline { color: var(--danger-text) !important; border-color: color-mix(in srgb, var(--danger-text) 55%, var(--line-strong)) !important; }
+
+.notice {
+  position: sticky;
+  bottom: 0;
+  margin-top: 16px;
+  padding: 10px 14px;
+  border-radius: var(--radius-btn);
+  background: var(--toast-bg);
+  color: var(--toast-text);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+  white-space: pre-line;
+}
+
+.backups { list-style: none; display: flex; flex-direction: column; gap: 6px; max-height: 220px; overflow-y: auto; }
+.backups li {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: var(--radius-btn);
+  background: var(--input-bg);
+  font-size: 12px;
+}
+.backups small { color: var(--sub); }
+.muted { color: var(--sub); }
+
+/* Theme picker */
+.skins { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(180px, 100%), 1fr)); gap: 10px; }
+.skins button {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 8px;
+  padding: 7px !important;
+  font-size: 12px !important;
+  text-align: left;
+}
+.skinTile { height: 44px; border-radius: 4px; display: flex; align-items: flex-end; padding: 6px; border: 1px solid rgba(0, 0, 0, 0.12); }
+.skinTile span { width: 26px; height: 8px; border-radius: 4px; }
+
+.fields { border: 0; padding: 0; margin: 0; min-width: 0; }
+/* App icon & Note background gallery */
+.iconRow { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+.iconPreview {
+  width: 44px;
+  height: 44px;
+  border-radius: 10px;
+  border: 1px solid var(--line-strong);
+  background: var(--input-bg);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  flex: none;
+}
+.iconPreview img { width: 100%; height: 100%; object-fit: contain; }
+
+.customColors { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(220px, 100%), 1fr)); gap: 4px 20px; }
+.noteSwatches { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; padding: 2px; }
+.noteSwatches button {
+  width: 26px;
+  height: 26px;
+  padding: 0 !important;
+  border-radius: 50% !important;
+  border: 2px solid rgba(0, 0, 0, 0.15) !important;
+}
+
+/* Hint and count side by side without overlapping (PRD-0.2 D-02). */
+.bgSelection { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: start; gap: 6px 16px; }
+.bgSelection .desc { margin: 0; }
+.bgSelection > span { font-size: 12px; color: var(--sub); white-space: nowrap; }
+.bgSelection > button { justify-self: start; }
+/* Rarely needed controls fold away (HEX input). */
+.more > summary { cursor: pointer; font-size: 13px; color: var(--sub); padding: 4px 0; }
+.more[open] > summary { margin-bottom: 8px; color: var(--text); }
+.applyPanel { display: flex; flex-direction: column; gap: 8px; border: 1px solid var(--line); border-radius: 8px; padding: 12px 14px; margin: 0; }
+.applyPanel legend { font-size: 13px; padding: 0 4px; }
+.applyPanel label { display: flex; align-items: center; gap: 8px; font-size: 13px; }
+.applyPanel p { margin: 4px 0 0; font-size: 12px; color: var(--sub); }
+.bgGallery {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(92px, 1fr));
+  grid-auto-rows: 68px;
+  align-content: start;
+  gap: 10px;
+  padding: 2px;
+}
+.bgCard, .bgCardWrap {
+  position: relative;
+  height: 68px;
+  border-radius: 8px;
+  border: 1px solid var(--line-strong);
+  background: var(--input-bg);
+  overflow: hidden;
+  padding: 0 !important;
+}
+.bgNonePreview {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  height: 100%;
+  font-size: 11.5px;
+  color: var(--sub);
+}
+.bgCardImgBtn {
+  width: 100%;
+  height: 100%;
+  padding: 0 !important;
+  border: 0 !important;
+  background: transparent !important;
+  display: block;
+}
+.bgCardImgBtn img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.fields:not(:disabled) .bgCardImgBtn:disabled { opacity: 0.45; cursor: not-allowed; }
+.bgBadge {
+  position: absolute;
+  left: 5px;
+  bottom: 5px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: var(--accent);
+  color: var(--on-accent);
+  font-size: 10px;
+  font-weight: 600;
+}
+.bgRemoveBtn {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  width: 20px;
+  height: 20px;
+  padding: 0 !important;
+  border-radius: 50% !important;
+  border: 0 !important;
+  background: var(--input-bg) !important;
+  color: var(--danger-text) !important;
+  font-size: 10px !important;
+  line-height: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.bgRemoveBtn:hover { background: linear-gradient(var(--hover), var(--hover)), var(--input-bg) !important; }
+
+.bgSeg { display: inline-flex; gap: 2px; padding: 2px; border-radius: 6px; background: var(--input-bg); border: 1px solid var(--line); }
+.bgSeg button { padding: 4px 12px !important; border: 0 !important; font-size: 12px !important; background: transparent !important; }
+.bgSeg button.bgSegOn { background: var(--accent) !important; color: var(--on-accent) !important; font-weight: 600; }
+
+/* Help tab */
+/* Key column takes a bounded share and wraps its chips; the description keeps at least
+   12em and drops below the keys only when the window is too narrow for both. */
+.helpList { font-size: 12px; }
+.helpRow {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 2px 12px;
+  padding: 7px 2px;
+  border-top: 1px solid var(--line);
+}
+.helpRow dt { flex: 0 0 clamp(8em, 38%, 18em); min-width: 0; }
+.helpRow dd { flex: 1 1 12em; min-width: 0; overflow-wrap: anywhere; line-height: 1.5; }
+.helpRow em { font-style: normal; color: var(--sub); }
+.block > small { font-size: 12px; line-height: 1.6; }
+.keys { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 3px 4px; }
+.combo { display: inline-flex; align-items: center; gap: 2px; white-space: nowrap; }
+.slash { color: var(--sub); margin-right: 2px; }
+.root button:focus-visible, .root select:focus-visible, .root input:focus-visible, .root summary:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+/* The search box shows one ring around the whole field, not a second one inside it. */
+.root .search input:focus-visible { outline: none; }
+.search:focus-within { outline: 2px solid var(--accent); outline-offset: 1px; }
+/* A selected tile has a solid accent ring; keyboard focus adds a dashed ring outside it,
+   so selection and focus never look alike (PRD-0.2 D-11). */
+.skins button.skinOn, .bgCardOn { outline: none; box-shadow: 0 0 0 2px var(--accent); }
+.noteSwatchOn { outline: none; box-shadow: 0 0 0 2px var(--panel-solid), 0 0 0 4px var(--accent); }
+.skins button:focus-visible, .noteSwatches button:focus-visible, .bgGallery button:focus-visible {
+  outline: 2px dashed var(--text);
+  outline-offset: 5px;
+}
+.healthList { display: grid; gap: 8px; font-size: 12px; margin: 0; }
+.healthList > div { display: flex; flex-wrap: wrap; gap: 4px 16px; justify-content: space-between; }
+.healthList dt { color: var(--sub); }
+.healthList dd { margin: 0; overflow-wrap: anywhere; }
+.healthBody p, .healthBody small, .rowBelow p { font-size: 12px; line-height: 1.5; }
+
+/* Container width follows text-size zoom, unlike viewport media queries. */
+@container (max-width: 600px) {
+  .root { flex-direction: column; }
+  /* The side column becomes a compact header: search and status on one line, sections below. */
+  .side {
+    width: 100%;
+    max-height: 50%;
+    flex-direction: row;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px 8px;
+    overflow-y: auto;
+    padding: 8px;
+    border-bottom: 1px solid var(--line);
+  }
+  .search { order: 1; flex: 1 1 90px; }
+  .sideHead { order: 2; min-height: 0; padding: 0; }
+  /* Only the "saved" confirmation takes part in the header row. */
+  .foot { display: contents; }
+  .footSaved { order: 3; font-size: 12px; }
+  .nav { order: 4; flex: 1 1 100%; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 2px; overflow: visible; padding: 0; }
+  .brand, .version, .footHint { display: none; }
+  .nav button { min-height: 0; padding: 6px; gap: 6px; overflow-wrap: anywhere; }
+  .nav button.navOn::before { display: none; }
+  .main { padding: 12px; }
+  .main h2 { margin-bottom: 12px; }
+  .row, .block, .stack { padding: 12px; }
+}
+/* The smallest window at the largest text size: section names alone, on one line each. */
+@container (max-width: 380px) {
+  .nav .icon { display: none; }
+  .nav button { padding: 5px 4px; font-size: 12px; justify-content: center; text-align: center; }
+  .search { min-height: 30px; }
+  .search input { height: 28px; }
+}

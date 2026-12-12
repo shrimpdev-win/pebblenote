@@ -1,0 +1,488 @@
+/* Sticky note — design/01-fluent-mica.html */
+.note {
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  background: var(--note-bg);
+  color: var(--note-text);
+  font-family: var(--font-note);
+  font-size: 14px;
+  position: relative;
+  overflow: hidden;
+  container-type: size;
+  /* Paper is light in every theme except Terminal Neon; native checkboxes follow the paper. */
+  color-scheme: light;
+}
+:global(:root[data-skin="neon"]) .note { color-scheme: dark; }
+/* Menus and popups are always white sheets, whatever the paper. */
+.menu, .popup { color-scheme: light; --danger-text: #b42318; }
+
+.bar {
+  height: 32px;
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 0;
+  padding: 0 3px;
+  background: var(--note-bar);
+  border-bottom: var(--note-bar-border);
+  color: var(--note-bar-text, #000);
+  user-select: none;
+}
+/* Everything between the title and the buttons is free for dragging the note. */
+.spacer { flex: 1 1 24px; align-self: stretch; min-width: 24px; }
+/* The title field is only as wide as its text (a hidden copy sizes the box), so an
+   empty or short title no longer covers the bar and blocks dragging. */
+.titleBox {
+  display: inline-grid;
+  align-items: center;
+  flex: 0 1 auto;
+  min-width: 44px;
+  margin-left: 3px;
+  overflow: hidden;
+  border-radius: 4px;
+}
+.titleBox::after {
+  content: attr(data-value);
+  grid-area: 1 / 1;
+  visibility: hidden;
+  white-space: pre;
+  font-size: 13px;
+  font-weight: 600;
+  padding: 2px 8px 2px 4px;
+  /* May shrink with the box: otherwise a long title makes the field wider than the box,
+     and typing scrolls the box, leaving the start of the title cut off afterwards. */
+  min-width: 0;
+  overflow: hidden;
+}
+.title {
+  grid-area: 1 / 1;
+  min-height: 24px;
+  min-width: 0;
+  width: 100%;
+  border: 0;
+  outline: 0;
+  background: transparent;
+  font: inherit;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--note-bar-text, #000);
+  padding: 2px 4px;
+  border-radius: 4px;
+}
+/* Clearly not a real title (PRD-0.2 D-18). */
+.title::placeholder { color: var(--note-bar-text, #000); opacity: 1; font-weight: 400; }
+.title:hover, .title:focus { background: var(--note-title-hover, rgba(255, 255, 255, 0.45)); }
+.bar button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 24px;
+  width: 24px;
+  min-width: 24px;
+  height: 24px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: inherit;
+  font-size: 13px;
+  line-height: 1;
+  cursor: pointer;
+}
+.bar button:hover { background: var(--note-hover, rgba(0, 0, 0, 0.08)); }
+.bar button:disabled { opacity: 0.4; cursor: default; background: transparent; }
+/* "설정" opens the popup beside the note; it carries its name so it does not have to be guessed. */
+.bar button.settings {
+  flex: none;
+  width: auto;
+  gap: 5px;
+  padding: 0 8px 0 6px;
+  margin-right: 2px;
+  font-size: 12px;
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, currentColor 22%, transparent);
+}
+.bar button.settings[aria-expanded="true"] { background: var(--note-active, rgba(0, 0, 0, 0.1)); }
+/* Opens the note library. Kept apart from the outlined Settings button. */
+.bar button.library { margin-right: 2px; }
+/* What is switched on for this note (always on top / on the desktop). Not a control. */
+.chip {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  gap: 4px;
+  height: 20px;
+  margin-right: 6px;
+  padding: 0 7px 0 5px;
+  border-radius: 10px;
+  background: var(--note-active, rgba(0, 0, 0, 0.1));
+  font-size: 11px;
+  white-space: nowrap;
+}
+.chip > * { pointer-events: none; }
+.chip svg { width: 13px; height: 13px; }
+/* Narrow notes (or large text) keep the icons and drop the words. */
+@container (max-width: 300px) {
+  .chip { padding: 0 4px; margin-right: 4px; }
+  .chip span { display: none; }
+}
+@container (max-width: 240px) {
+  .bar button.settings { flex: 0 0 24px; width: 24px; padding: 0; margin-right: 0; box-shadow: none; }
+  .bar button.settings span { display: none; }
+  .bar button.library { margin-right: 0; }
+}
+/* The smallest note at the largest text: with a status chip the title gives way, so the
+   Hide button is not pushed out of the window. */
+@container (max-width: 160px) {
+  .titleBox { min-width: 24px; }
+}
+/* Below this a third button would take the room the title needs beside a status chip
+   (the default note at the largest text is 169px wide): the library stays reachable
+   from the Settings popup. */
+@container (max-width: 180px) {
+  .bar button.library { display: none; }
+}
+/* Inactive notes hide the title bar (space is kept so text doesn't jump); hover brings it back for dragging. */
+.bar { transition: opacity 0.15s, background-color 0.15s; }
+.note.inactive:not(:hover) .bar { opacity: 0; background: transparent; border-bottom-color: transparent; }
+/* Optional persistent title, without exposing the whole inactive toolbar or
+   changing its reserved height. A title-only backing stays readable on images
+   and fully transparent paper. Focus/hover retains the normal editing controls. */
+:global(:root[data-note-title-always-visible]) .note.inactive:not(:hover):not(:focus-within) .bar {
+  opacity: 1;
+  background: transparent;
+  border-bottom-color: transparent;
+}
+:global(:root[data-note-title-always-visible]) .note.inactive:not(:hover):not(:focus-within) .bar > :not(.titleBox) {
+  opacity: 0;
+  pointer-events: none;
+}
+:global(:root[data-note-title-always-visible]) .note.inactive:not(:hover):not(:focus-within) .title {
+  background: var(--note-bar);
+}
+
+.menu {
+  position: absolute;
+  top: 34px;
+  right: 6px;
+  z-index: 10;
+  width: 190px;
+  max-width: calc(100% - 12px);
+  max-height: calc(100% - 40px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  background: #fff;
+  color: #1b1b1f;
+  border: 1px solid rgba(0, 0, 0, 0.1);
+  border-radius: 8px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.18);
+  padding: 6px;
+  display: flex;
+  flex-direction: column;
+}
+.mi {
+  flex: none;
+  text-align: left;
+  border: 0;
+  background: transparent;
+  font: inherit;
+  font-size: 13px;
+  padding: 7px 8px;
+  border-radius: 4px;
+  cursor: pointer;
+}
+.mi:hover { background: rgba(0, 0, 0, 0.05); }
+.danger { color: #c62828; font-weight: 600; }
+
+.body {
+  flex: 1;
+  overflow-y: auto;
+  padding: 8px 16px 12px;
+  line-height: 1.6;
+}
+.body::-webkit-scrollbar { width: 6px; }
+.body::-webkit-scrollbar-thumb { background: rgba(0, 0, 0, 0.15); border-radius: 3px; }
+
+.body :global(.ProseMirror) { outline: none; min-height: 100%; }
+.body :global(.ProseMirror p) { margin: 0; }
+.body :global(.ProseMirror h1),
+.body :global(.ProseMirror h2),
+.body :global(.ProseMirror h3) { font-size: 16px; margin: 4px 0; }
+.body :global(.ProseMirror ul),
+.body :global(.ProseMirror ol) { padding-left: 20px; margin: 2px 0; }
+.body :global(.ProseMirror ul[data-type="taskList"]) { list-style: none; padding-left: 2px; }
+.body :global(.ProseMirror ul[data-type="taskList"] li) { display: flex; gap: 8px; align-items: flex-start; }
+.body :global(.ProseMirror ul[data-type="taskList"] li > label) { flex: none; margin-top: 2px; }
+.body :global(.ProseMirror ul[data-type="taskList"] li > div) { flex: 1; }
+.body :global(.ProseMirror ul[data-type="taskList"] li[data-checked="true"] > div) { color: var(--note-muted); text-decoration: line-through; }
+.body :global(.ProseMirror input[type="checkbox"]) { width: 15px; height: 15px; accent-color: var(--accent); cursor: pointer; }
+.body :global(.ProseMirror mark) { background: #fff176; padding: 0 1px; border-radius: 2px; }
+/* Keep the browser's dark default highlight ink, while respecting an explicit
+   text colour on TipTap's outer text-style span. */
+.body :global(.ProseMirror span[style^="color:"] mark),
+.body :global(.ProseMirror span[style*="; color:"] mark),
+.body :global(.ProseMirror span[style*=";color:"] mark) { color: inherit; }
+.body :global(.ProseMirror img) { max-width: 100%; border-radius: 6px; display: block; margin: 4px 0; }
+.body :global(.ProseMirror img.ProseMirror-selectednode) { outline: 2px solid var(--accent); }
+.body :global(.ProseMirror pre) {
+  background: var(--note-code-bg, rgba(0, 0, 0, 0.06));
+  border-radius: 6px;
+  padding: 6px 8px;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  white-space: pre-wrap;
+}
+.body :global(.ProseMirror code) { font-family: var(--font-mono); font-size: 12px; background: var(--note-code-bg, rgba(0, 0, 0, 0.06)); padding: 0 3px; border-radius: 3px; }
+.body :global(.ProseMirror a) { color: var(--note-link); }
+.body :global(.ProseMirror blockquote) { border-left: 3px solid rgba(0, 0, 0, 0.2); padding-left: 8px; color: var(--note-muted); }
+
+/* Formatting toolbar: shown while hovering or editing. */
+.toolbar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 1px;
+  /* The 28px targets replace padding, keeping a single row 29px tall. */
+  padding: 0 3px;
+  border-top: 1px solid rgba(0, 0, 0, 0.07);
+  background: var(--note-bg);
+  opacity: 0;
+  transition: opacity 0.12s;
+  /* Narrow notes wrap the toolbar onto more rows instead of hiding buttons. */
+  position: relative;
+  flex-wrap: wrap;
+  row-gap: 2px;
+}
+.toolbarControls { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 0; min-width: 0; width: 100%; }
+.note:hover .toolbar,
+.note:focus-within .toolbar { opacity: 1; }
+.toolbar button {
+  min-width: 21px;
+  height: 22px;
+  padding: 0 2px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  font-size: 12px;
+  cursor: pointer;
+  color: var(--note-text);
+}
+.toolbarControls > button { min-width: 28px; height: 28px; scroll-margin-inline: 1px; }
+/* Keep the focus outline inside the target at the window and scroll edges. */
+.toolbarControls > button:focus-visible { outline-offset: -2px; }
+.toolbarControls > button:hover { background: var(--note-hover, rgba(0, 0, 0, 0.08)); }
+.toolbarControls > button.on { background: var(--note-active, rgba(0, 0, 0, 0.14)); }
+.sep { width: 1px; height: 14px; background: rgba(0, 0, 0, 0.12); }
+.aa { font-weight: 700; text-decoration: underline 2px #d93025; }
+.colors { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.popup .dot { min-width: 0; width: 18px; height: 18px; border-radius: 50%; padding: 0; box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.2); }
+/* "No colour" reads as a swatch of its own: same circle, struck through. */
+.popup .dotClear {
+  min-width: 0; width: 18px; height: 18px; padding: 0; border-radius: 50%;
+  background: linear-gradient(135deg, transparent 45%, #d93025 45% 55%, transparent 55%), #fff;
+  box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.35);
+  font-size: 0; color: transparent;
+}
+
+
+/* Toolbar stays visible while one of its popups is open. */
+.toolbarPinned { opacity: 1; }
+.toolbar .dropBtn { display: inline-flex; align-items: center; justify-content: center; gap: 1px; padding: 0 3px; min-width: 28px; font-size: 12px; }
+.highlightBtn {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  margin-bottom: 8px;
+  padding: 5px 6px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: #1b1b1f;
+  font: inherit;
+  font-size: 13px;
+  cursor: pointer;
+}
+.highlightBtn:hover { background: rgba(0, 0, 0, 0.06); }
+.hlSwatch { width: 16px; height: 12px; border-radius: 2px; background: #fff176; border: 1px solid rgba(0, 0, 0, 0.15); }
+.caret { font-size: 8px; opacity: 0.6; }
+
+.popup {
+  --note-text: #1b1b1f;
+  position: absolute;
+  bottom: calc(100% + 4px);
+  right: 6px;
+  z-index: 10;
+  background: #fff;
+  color: #1b1b1f;
+  border: 1px solid rgba(0, 0, 0, 0.1);
+  border-radius: 8px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.18);
+  padding: 8px;
+  font-family: var(--font);
+  max-width: calc(100% - 12px);
+}
+.colorPopup { width: 252px; overflow-y: auto; overscroll-behavior: contain; }
+.list {
+  display: flex;
+  flex-direction: column;
+  padding: 4px;
+  width: 190px;
+  max-width: calc(100% - 12px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.sizeList { width: 120px; }
+.list::-webkit-scrollbar { width: 8px; }
+.list::-webkit-scrollbar-track { background: transparent; margin: 6px 0; }
+.list::-webkit-scrollbar-thumb {
+  background: rgba(0, 0, 0, 0.16);
+  border-radius: 8px;
+  border: 2px solid transparent;
+  background-clip: padding-box;
+}
+.list::-webkit-scrollbar-thumb:hover { background-color: rgba(0, 0, 0, 0.3); }
+.list::-webkit-scrollbar-button { display: none; height: 0; }
+.list button {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  min-height: 28px;
+  padding: 0 8px 0 4px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: #1b1b1f;
+  font-size: 14px;
+  text-align: left;
+  cursor: pointer;
+}
+.list button:hover { background: rgba(0, 0, 0, 0.06); }
+.list button.optOn { background: #e5edff; color: #183d8c; font-weight: 600; }
+.check { width: 14px; flex: none; font-size: 12px; text-align: center; }
+
+/* ---- Background image ("메모 꾸미기") ---- */
+.bgLayer { position: absolute; inset: 0; z-index: 0; overflow: hidden; pointer-events: none; }
+.bgPaper { position: absolute; inset: 0; background: var(--note-bg); }
+.bgImage {
+  position: absolute;
+  inset: 0;
+  background-size: cover;
+  background-repeat: no-repeat;
+}
+/* Bleed past the edges so the blur does not fade into the paper colour at the borders. */
+.bgBlur { inset: -16px; filter: blur(6px); }
+/* One tint over the entire image; the clarity percentage is 100 minus this opacity. */
+.bgTint { position: absolute; inset: 0; background: var(--note-bg); }
+.note > .bar,
+.note > .body { position: relative; z-index: 1; }
+.note > .toolbar { z-index: 1; }
+.hasBg .bar {
+  background: color-mix(in srgb, var(--note-bar) 82%, transparent);
+  backdrop-filter: blur(10px);
+}
+.hasBg .toolbar {
+  background: var(--note-bg);
+  backdrop-filter: blur(10px);
+}
+/* A soft halo in the paper colour keeps text legible over busy parts of the image. */
+.hasBg .body :global(.ProseMirror) {
+  text-shadow: 0 0 1px var(--note-bg), 0 0 4px var(--note-bg), 0 0 10px var(--note-bg);
+}
+.hasBg .body { background: transparent; }
+.hasBg .body :global(.ProseMirror img) { text-shadow: none; box-shadow: 0 1px 6px rgba(0, 0, 0, 0.18); }
+
+.menu { max-height: calc(100% - 42px); overflow-y: auto; overscroll-behavior: contain; }
+.mi { color: #1b1b1f; }
+.mi.danger { color: #c62828; }
+.mi:disabled { opacity: 0.5; cursor: default; }
+.imgMenu { right: auto; width: 210px; z-index: 20; }
+
+.clearSurface, .transparent { background: transparent; }
+.transparent .body { background: transparent; }
+.transparent .body :global(.ProseMirror) { text-shadow: -1px -1px 0 #fff, 1px -1px 0 #fff, -1px 1px 0 #fff, 1px 1px 0 #fff; }
+.transparent .bar, .transparent .toolbar { background: transparent; border-color: transparent; }
+.transparent .bar button, .transparent .title, .transparent .chip { background: var(--note-bar); }
+.transparent .bar button:hover, .transparent .bar button.settings[aria-expanded="true"], .transparent .title:hover, .transparent .title:focus {
+  background: var(--note-title-hover, color-mix(in srgb, var(--note-bar) 88%, #000));
+}
+.transparent:hover .toolbar, .transparent:focus-within .toolbar { background: var(--note-bg); }
+.note.inactive:focus-within .bar { opacity: 1; }
+
+/* Registered icons (F4-25): a shelf of launchable files, folders and shortcuts under the text. */
+.items {
+  flex: none;
+  position: relative;
+  z-index: 1;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(62px, 1fr));
+  gap: 2px;
+  max-height: 46%;
+  overflow-y: auto;
+  padding: 4px 8px 6px;
+  border-top: 1px solid rgba(0, 0, 0, 0.07);
+}
+.items::-webkit-scrollbar { width: 6px; }
+.items::-webkit-scrollbar-thumb { background: rgba(0, 0, 0, 0.15); border-radius: 3px; }
+.item {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+  min-width: 0;
+  padding: 5px 2px 4px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-size: 11px;
+  line-height: 1.25;
+  cursor: pointer;
+}
+.item:hover, .item:focus-visible { background: var(--note-active, rgba(0, 0, 0, 0.08)); }
+.item:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.item img, .itemGlyph { width: 32px; height: 32px; flex: none; -webkit-user-drag: none; }
+.itemGlyph { display: grid; place-items: center; font-size: 22px; line-height: 1; }
+.itemLabel {
+  max-width: 100%;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  text-align: center;
+}
+.itemMissing img, .itemMissing .itemGlyph { opacity: 0.4; filter: grayscale(1); }
+.itemMissing .itemLabel { text-decoration: line-through; color: var(--note-muted); }
+.itemDragging { opacity: 0.4; }
+.itemTarget { box-shadow: inset 2px 0 0 var(--accent); }
+/* Shown only while files are dragged over the note. */
+.itemsDrop {
+  flex: none;
+  position: relative;
+  z-index: 1;
+  margin: 0 8px 6px;
+  padding: 10px 8px;
+  border: 2px dashed color-mix(in srgb, var(--accent) 60%, transparent);
+  border-radius: 8px;
+  background: var(--note-bg);
+  font-size: 12px;
+  text-align: center;
+}
+.itemsDropOver { border-style: solid; background: color-mix(in srgb, var(--accent) 14%, var(--note-bg)); }
+.itemMenu { right: auto; width: 170px; z-index: 20; }
+.transparent .items { border-color: transparent; }
+.transparent .item { background: var(--note-bar); }
+.saveError { position: relative; z-index: 2; display: flex; flex: 0 1 auto; max-height: 45%; overflow-y: auto; flex-wrap: wrap; gap: 6px; padding: 6px 8px; background: #fff1f0; color: #8b1515; font-size: 12px; }
+.saveError span { flex: 1 1 100%; overflow-wrap: anywhere; }
+.saveError button { border: 1px solid currentColor; background: #fff; color: inherit; font: inherit; border-radius: 3px; padding: 2px 6px; cursor: pointer; }
+.saveError button:hover { background: #ffe3e0; }
+.saveState { position: relative; z-index: 2; padding: 2px 8px; color: var(--note-text); background: var(--note-bg); font-size: 11px; }
+
+@container (max-height: 180px) {
+  /* Keep a complete editing line even at the minimum window and 20px UI text. */
+  .body { padding-top: 4px; padding-bottom: 4px; }
+  .toolbarControls { flex-wrap: nowrap; overflow-x: auto; }
+  .toolbarControls > * { flex-shrink: 0; }
+}

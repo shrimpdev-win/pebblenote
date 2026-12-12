@@ -1,0 +1,859 @@
+import { listen } from "@tauri-apps/api/event";
+import { invoke } from "@tauri-apps/api/core";
+import { EditorContent, useEditor, useEditorState, type Editor } from "@tiptap/react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { t, useT, type Key } from "../i18n";
+import { api, settingsApi, type AppSettings, type Note as NoteModel, type NotePatch } from "../lib/api";
+import { BackgroundLayer, backgroundOpacity, effectiveBackground } from "./Background";
+import { ItemShelf } from "./Items";
+import { blobHashes, blobHashOf, extensions, FONT_FAMILIES, FONT_SIZES, isOpenableUrl, looksLikeMarkdown, TEXT_COLORS } from "./editor";
+import styles from "./Note.module.css";
+import { uiZoom } from "../lib/theme";
+import { WindowControlIcon } from "../lib/WindowControlIcon";
+import { ColorPicker } from "../lib/ColorPicker";
+import { cssRgbHex, noteColorStyle } from "../lib/colors";
+import { SaveSession, readDraft, recoveryDraft, type NoteDraft } from "./save-session";
+import { errorText } from "../lib/errors";
+import { IconLabel } from "../lib/IconLabel";
+
+const SAVE_DEBOUNCE_MS = 500;
+/** The recovery snapshot (JSON, text, Markdown) is built at most this often while typing. */
+const REMEMBER_THROTTLE_MS = 250;
+const saveFailure = (error: unknown) => `${t("note.saveFailed")} ${errorText(error)}`;
+
+function deferred() {
+  let resolve!: () => void;
+  const promise = new Promise<void>((done) => { resolve = done; });
+  return { promise, resolve };
+}
+const TEXT_COLOR_LABELS: Record<string, Key> = {
+  "#000000": "note.color.black", "#d93025": "note.color.red", "#e8710a": "note.color.orange",
+  "#188038": "note.color.green", "#1a73e8": "note.color.blue", "#9334e6": "note.color.purple",
+  "#c2185b": "note.color.pink", "#5f6368": "note.color.gray", "#ffffff": "note.color.white",
+};
+
+function parseDoc(doc: string) {
+  try {
+    return JSON.parse(doc);
+  } catch {
+    return "";
+  }
+}
+
+/**
+ * Uploads pasted/dropped image files and inserts them sequentially in the original order,
+ * each right after the previous one.
+ *
+ * The place is fixed when the files arrive and follows later edits. Inserting at whatever is
+ * selected when the upload ends would replace text the user selected while waiting.
+ */
+function insertImages(editor: Editor, files: File[], runTask: (key: string, work: () => Promise<void>) => void, at?: number): boolean {
+  const images = files.filter((f) => f.type.startsWith("image/"));
+  if (images.length === 0) return false;
+  // A paste replaces the selection, as any paste does; that happens now, not after the upload.
+  if (at === undefined && !editor.state.selection.empty) editor.commands.deleteSelection();
+  let pos = Math.min(at ?? editor.state.selection.from, editor.state.doc.content.size);
+  let inserting = false;
+  // Text typed at the same spot stays after the image (-1); our own insert moves past it (1).
+  const follow = ({ transaction }: { transaction: { mapping: { map(pos: number, assoc?: number): number } } }) => {
+    pos = transaction.mapping.map(pos, inserting ? 1 : -1);
+  };
+  editor.on("transaction", follow);
+  let next = 0;
+  // A failed batch resumes at its first failed file, without repeating earlier images.
+  runTask(`${crypto.randomUUID()}:${images[0].name}`, async () => {
+    while (next < images.length) {
+      const file = images[next];
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      const url = (await api.blobPut(bytes)).url;
+      if (editor.isDestroyed) throw new Error("editor_closed_during_upload");
+      inserting = true;
+      try {
+        // The user's selection is left where it is.
+        editor.commands.insertContentAt(Math.min(pos, editor.state.doc.content.size), { type: "image", attrs: { src: url } }, { updateSelection: false });
+      } finally {
+        inserting = false;
+      }
+      next++;
+    }
+    // Kept while a failed batch waits for a retry; dropped once every image is in.
+    editor.off("transaction", follow);
+  });
+  return true;
+}
+
+type Popup = "list" | "color" | "font" | "size" | null;
+
+function Toolbar({ editor }: { editor: Editor }) {
+  const [popup, setPopup] = useState<Popup>(null);
+  const [popupMaxH, setPopupMaxH] = useState(240);
+  const toolbarRef = useRef<HTMLDivElement>(null);
+  const popupSelection = useRef<{ from: number; to: number; empty: boolean } | null>(null);
+  const s = useEditorState({
+    editor,
+    selector: ({ editor: e }) => ({
+      bold: e.isActive("bold"),
+      italic: e.isActive("italic"),
+      underline: e.isActive("underline"),
+      strike: e.isActive("strike"),
+      bullet: e.isActive("bulletList"),
+      ordered: e.isActive("orderedList"),
+      task: e.isActive("taskList"),
+      highlight: e.isActive("highlight"),
+      color: e.getAttributes("textStyle").color as string | undefined,
+      fontSize: (e.getAttributes("textStyle").fontSize as string | undefined) ?? null,
+      fontFamily: (e.getAttributes("textStyle").fontFamily as string | undefined) ?? null,
+    }),
+  });
+
+  // Fit popups into the space above the toolbar and reveal the current choice.
+  useLayoutEffect(() => {
+    if (!popup || !toolbarRef.current) return;
+    const toolbar = toolbarRef.current;
+    const fit = () => setPopupMaxH(Math.max(24, toolbar.getBoundingClientRect().top / uiZoom() - 10));
+    fit();
+    toolbarRef.current.querySelector(`.${styles.optOn}`)?.scrollIntoView({ block: "center" });
+    const observer = new ResizeObserver(fit);
+    observer.observe(toolbar);
+    if (toolbar.parentElement) observer.observe(toolbar.parentElement);
+    window.addEventListener("resize", fit);
+    return () => { observer.disconnect(); window.removeEventListener("resize", fit); };
+  }, [popup]);
+
+  // Close popups on outside click or Escape.
+  useEffect(() => {
+    if (!popup) return;
+    const onDown = (e: MouseEvent) => {
+      if (!toolbarRef.current?.contains(e.target as Node)) setPopup(null);
+    };
+    const onKey = (e: KeyboardEvent) => e.key === "Escape" && setPopup(null);
+    window.addEventListener("mousedown", onDown, true);
+    window.addEventListener("keydown", onKey, true);
+    return () => {
+      window.removeEventListener("mousedown", onDown, true);
+      window.removeEventListener("keydown", onKey, true);
+    };
+  }, [popup]);
+
+  const btn = (active: boolean, title: string, label: React.ReactNode, run: () => void, cls = "", opens: Popup = null, name = title) => (
+    <button type="button" title={title} aria-label={name} aria-pressed={opens ? undefined : active}
+      aria-description={opens === "font" || opens === "size" ? t("note.tb.applyTip") : undefined}
+      aria-expanded={opens ? popup === opens : undefined} aria-controls={opens ? `note-toolbar-${opens}` : undefined}
+      className={`${active ? styles.on : ""} ${cls}`} onMouseDown={(e) => e.preventDefault()}
+      onFocus={(e) => e.currentTarget.scrollIntoView({ block: "nearest", inline: "nearest" })} onClick={run}>
+      {label}
+    </button>
+  );
+  const toggle = (p: Popup) => {
+    const { from, to, empty } = editor.state.selection;
+    popupSelection.current = { from, to, empty };
+    setPopup((cur) => (cur === p ? null : p));
+  };
+  const chain = () => editor.chain().focus();
+  /** With no selection, style changes apply to the whole note (then the cursor is restored). */
+  const applyStyle = (run: (c: ReturnType<typeof chain>) => ReturnType<typeof chain>) => {
+    // A custom colour input legitimately takes focus away from the editor.
+    // Restore the selection captured when the popup opened before applying it.
+    const { from, to, empty } = popupSelection.current ?? editor.state.selection;
+    if (!empty) run(chain().setTextSelection({ from, to })).run();
+    else run(chain().selectAll()).setTextSelection({ from, to }).run();
+    setPopup(null);
+  };
+
+  const sizeLabel = s.fontSize ? s.fontSize.replace("px", "") : "14";
+  const fontLabel = FONT_FAMILIES.find((f) => f.css === s.fontFamily)?.label;
+
+  return (
+    <div ref={toolbarRef} className={`${styles.toolbar} ${popup ? styles.toolbarPinned : ""}`}>
+      <div className={styles.toolbarControls}>
+      {btn(s.bold, t("note.tb.bold"), <b>B</b>, () => chain().toggleBold().run())}
+      {btn(s.italic, t("note.tb.italic"), <i>I</i>, () => chain().toggleItalic().run())}
+      {btn(s.underline, t("note.tb.underline"), <u>U</u>, () => chain().toggleUnderline().run())}
+      {btn(s.strike, t("note.tb.strike"), <s>S</s>, () => chain().toggleStrike().run())}
+      <span className={styles.sep} />
+      {btn(s.task, t("note.tb.task"), "☑", () => chain().toggleTaskList().run())}
+      {btn(
+        popup === "list" || s.bullet || s.ordered,
+        `${t("note.tb.bullet")} / ${t("note.tb.ordered")}`,
+        <>
+          <span aria-hidden="true">{s.ordered ? "1." : "≡"}</span>
+          <span className={styles.caret} aria-hidden="true">▾</span>
+        </>,
+        () => toggle("list"),
+        styles.dropBtn,
+        "list",
+      )}
+      <span className={styles.sep} />
+      {btn(
+        popup === "color" || s.highlight,
+        `${t("note.tb.color.title")} / ${t("note.tb.highlight")}`,
+        <>
+          <span className={styles.aa} aria-hidden="true">A</span>
+          <span className={styles.caret} aria-hidden="true">▾</span>
+        </>,
+        () => toggle("color"),
+        styles.dropBtn,
+        "color",
+      )}
+      {btn(
+        popup === "font",
+        `${t("note.tb.fontFamily")}${fontLabel ? `: ${fontLabel}` : ""} — ${t("note.tb.applyTip")}`,
+        <>
+          <span aria-hidden="true" style={s.fontFamily ? { fontFamily: s.fontFamily } : undefined}>가</span>
+          <span className={styles.caret} aria-hidden="true">▾</span>
+        </>,
+        () => toggle("font"),
+        styles.dropBtn,
+        "font",
+        `${t("note.tb.fontFamily")}: ${fontLabel || s.fontFamily || t("note.tb.fontFamilyDefault")}`,
+      )}
+      {btn(
+        popup === "size",
+        `${t("note.tb.fontSize")} — ${t("note.tb.applyTip")}`,
+        <>
+          {sizeLabel}
+          <span className={styles.caret} aria-hidden="true">▾</span>
+        </>,
+        () => toggle("size"),
+        styles.dropBtn,
+        "size",
+        `${t("note.tb.fontSize")}: ${sizeLabel}`,
+      )}
+      </div>
+
+      {popup === "list" && (
+        <div id="note-toolbar-list" aria-label={`${t("note.tb.bullet")} / ${t("note.tb.ordered")}`} className={`${styles.popup} ${styles.list} ${styles.sizeList}`} style={{ maxHeight: popupMaxH }} onMouseDown={(e) => e.preventDefault()} role="listbox">
+          {[
+            { active: s.bullet, label: `•  ${t("note.tb.bullet")}`, run: () => chain().toggleBulletList().run() },
+            { active: s.ordered, label: `1.  ${t("note.tb.ordered")}`, run: () => chain().toggleOrderedList().run() },
+          ].map((o) => (
+            <button
+              key={o.label}
+              type="button"
+              role="option"
+              aria-selected={o.active}
+              className={o.active ? styles.optOn : ""}
+              onClick={() => {
+                o.run();
+                setPopup(null);
+              }}
+            >
+              <span className={styles.check}>{o.active ? "✓" : ""}</span>
+              {o.label.replace(/ \(.*\)$/, "")}
+            </button>
+          ))}
+        </div>
+      )}
+      {popup === "color" && (
+        <div id="note-toolbar-color" role="group" aria-label={t("note.tb.color")} className={`${styles.popup} ${styles.colorPopup}`} style={{ maxHeight: popupMaxH }} onMouseDown={(e) => {
+          if (!(e.target instanceof HTMLInputElement)) e.preventDefault();
+        }}>
+          <button
+            type="button"
+            aria-pressed={s.highlight}
+            className={`${styles.highlightBtn} ${s.highlight ? styles.optOn : ""}`}
+            onClick={() => {
+              chain().toggleHighlight().run();
+              setPopup(null);
+            }}
+          >
+            <span className={styles.hlSwatch} /> {t("note.tb.highlight")}
+          </button>
+          <div className={styles.colors}>
+            {TEXT_COLORS.map((c) => (
+              <button key={c} type="button" title={`${t("note.tb.color")}: ${t(TEXT_COLOR_LABELS[c])}`}
+                aria-label={`${t("note.tb.color")}: ${t(TEXT_COLOR_LABELS[c])}`} aria-pressed={s.color === c}
+                className={styles.dot} style={{ background: c }} onClick={() => applyStyle((x) => x.setColor(c))} />
+            ))}
+            <button type="button" title={t("note.tb.clearColor")} aria-label={t("note.tb.clearColor")} className={styles.dotClear} onClick={() => applyStyle((x) => x.unsetColor())}>
+              ⌀
+            </button>
+          </div>
+          <ColorPicker
+            label={t("color.custom")}
+            value={cssRgbHex(s.color ?? getComputedStyle(editor.view.dom).getPropertyValue("--note-text")) ?? "#000000"}
+            onCommit={(hex) => applyStyle((chain) => chain.setColor(hex))}
+          />
+        </div>
+      )}
+      {popup === "font" && (
+        <div id="note-toolbar-font" aria-label={t("note.tb.fontFamily")} className={`${styles.popup} ${styles.list}`} style={{ maxHeight: popupMaxH }} onMouseDown={(e) => e.preventDefault()} role="listbox">
+          {[{ label: t("note.tb.fontFamilyDefault"), css: "" }, ...FONT_FAMILIES].map((f) => {
+            const active = (s.fontFamily ?? "") === f.css;
+            return (
+              <button
+                key={f.css || "default"}
+                type="button"
+                role="option"
+                aria-selected={active}
+                className={active ? styles.optOn : ""}
+                style={f.css ? { fontFamily: f.css } : undefined}
+                onClick={() => applyStyle((c) => (f.css ? c.setFontFamily(f.css) : c.unsetFontFamily()))}
+              >
+                <span className={styles.check}>{active ? "✓" : ""}</span>
+                {f.label}
+              </button>
+            );
+          })}
+        </div>
+      )}
+      {popup === "size" && (
+        <div id="note-toolbar-size" aria-label={t("note.tb.fontSize")} className={`${styles.popup} ${styles.list} ${styles.sizeList}`} style={{ maxHeight: popupMaxH }} onMouseDown={(e) => e.preventDefault()} role="listbox">
+          {FONT_SIZES.map((px) => {
+            const value = px ? `${px}px` : null;
+            const active = s.fontSize === value;
+            return (
+              <button
+                key={px ?? "default"}
+                type="button"
+                role="option"
+                aria-selected={active}
+                className={active ? styles.optOn : ""}
+                onClick={() => applyStyle((c) => (value ? c.setFontSize(value) : c.unsetFontSize()))}
+              >
+                <span className={styles.check}>{active ? "✓" : ""}</span>
+                {px ? `${px}px` : t("note.tb.fontDefault")}
+              </button>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+}
+
+export default function Note({ id, themeVersion }: { id: number; themeVersion: number }) {
+  useT();
+  const [note, setNote] = useState<NoteModel | null>(null);
+  /** Settings > Notes: whether notes snap to each other (the drag hint follows it). */
+  const [snap, setSnap] = useState(true);
+  /** The "이 메모 설정" popup beside this note (src-tauri/src/note_panel.rs). */
+  const [panelOpen, setPanelOpen] = useState(false);
+  /** Right-click menu on a stored image inside the note. */
+  const [imgMenu, setImgMenu] = useState<{ x: number; y: number; hash: string; img: HTMLImageElement } | null>(null);
+  const [title, setTitle] = useState("");
+  const saveTimer = useRef<number | undefined>(undefined);
+  const editorRef = useRef<Editor | null>(null);
+  const titleRef = useRef("");
+  const ready = useRef(false);
+  const refreshNoteRef = useRef<(() => Promise<void>) | null>(null);
+  const activeFlush = useRef<number | null>(null);
+  const [saveError, setSaveError] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [loadFailed, setLoadFailed] = useState(false);
+  const surfaceRef = useRef<HTMLDivElement>(null);
+  const surfaceQueue = useRef<Promise<unknown>>(Promise.resolve());
+  // The backend waits for flush ACKs only from windows that reported a ready surface, so
+  // report ready once `note://flush` can reach this window (PRD-0.2 B-08).
+  const flushListening = useRef<ReturnType<typeof deferred> | null>(null);
+  flushListening.current ??= deferred();
+  const [surfaceError, setSurfaceError] = useState<string | null>(null);
+  const [surfaceRetry, setSurfaceRetry] = useState(0);
+  const [frozen, setFrozen] = useState(false);
+  const [imageFailures, setImageFailures] = useState<string[]>([]);
+  const [draftRecovered, setDraftRecovered] = useState(false);
+  const draftKey = `pn.note.draft.${id}`;
+  const nativeSession = useRef(crypto.randomUUID());
+  const draftClock = useRef(0);
+  const reloadRef = useRef<(() => Promise<void>) | null>(null);
+  const sessionRef = useRef<SaveSession<NoteDraft> | null>(null);
+  if (!sessionRef.current) {
+    sessionRef.current = new SaveSession<NoteDraft>(async (draft, { checkpointFailed }) => {
+      try {
+        await invoke("note_save", {
+          id, title: draft.title, doc: draft.doc, contentText: draft.text, contentMd: draft.markdown, blobHashes: draft.blobs,
+          checkpointFailed, session: nativeSession.current,
+        });
+      } catch (e) {
+        setSaveError(saveFailure(e));
+        throw e;
+      }
+    }, () => {
+      setSaveError(null);
+      try { localStorage.removeItem(draftKey); } catch { /* Committed DB remains authoritative. */ }
+    }, async (draft, revision) => {
+      try {
+        await api.noteDraftPut(id, nativeSession.current, revision, draft);
+      } catch (error) {
+        setSaveError(`${t("note.draftUnavailable")} ${errorText(error)}`);
+        throw error;
+      }
+    });
+  }
+  const session = sessionRef.current;
+
+  const remember = useCallback((current = editorRef.current) => {
+    if (!ready.current || !current) return;
+    const json = current.getJSON();
+    const draft: NoteDraft = {
+      version: 1, title: titleRef.current, doc: JSON.stringify(json),
+      text: current.getText({ blockSeparator: "\n" }).replace(/\n{2,}/g, "\n").trim(),
+      markdown: current.getMarkdown(), blobs: blobHashes(json), at: Math.max(Date.now(), draftClock.current + 1),
+    };
+    draftClock.current = draft.at;
+    session.update(draft);
+    // Fast renderer fallback; durable recovery is the independent native journal ACK.
+    try { localStorage.setItem(draftKey, JSON.stringify(draft)); }
+    catch { setSaveError(t("note.draftUnavailable")); }
+  }, [draftKey, session]);
+
+  // Building the snapshot serializes the whole document three ways and writes it; doing that
+  // on every keystroke made typing in long notes lag. It now runs at most every 250 ms while
+  // typing, and always right before a save, hide or close (PRD-0.2 B-09).
+  const rememberTimer = useRef<number | undefined>(undefined);
+  const rememberSoon = useCallback(() => {
+    if (rememberTimer.current !== undefined) return;
+    rememberTimer.current = window.setTimeout(() => {
+      rememberTimer.current = undefined;
+      remember();
+    }, REMEMBER_THROTTLE_MS);
+  }, [remember]);
+  const rememberNow = useCallback(() => {
+    if (rememberTimer.current === undefined) return;
+    window.clearTimeout(rememberTimer.current);
+    rememberTimer.current = undefined;
+    remember();
+  }, [remember]);
+  useEffect(() => () => window.clearTimeout(rememberTimer.current), []);
+
+  const save = useCallback(async () => {
+    window.clearTimeout(saveTimer.current);
+    saveTimer.current = undefined;
+    rememberNow();
+    await session.save();
+  }, [session, rememberNow]);
+
+  const flush = useCallback(async () => {
+    window.clearTimeout(saveTimer.current);
+    saveTimer.current = undefined;
+    if (!ready.current) throw new Error("note_not_loaded");
+    rememberNow();
+    await session.flush();
+  }, [session, rememberNow]);
+
+  const runImageTask = useCallback((key: string, work: () => Promise<void>) => {
+    void session.task(key, work).then(() => {
+      setImageFailures(session.failedTasks);
+      void save().catch(() => {});
+    }, () => setImageFailures(session.failedTasks));
+  }, [session, save]);
+
+  const editor = useEditor({
+    extensions,
+    content: "",
+    editable: false,
+    autofocus: false,
+    onUpdate: () => {
+      rememberSoon();
+      window.clearTimeout(saveTimer.current);
+      saveTimer.current = window.setTimeout(() => void save().catch(() => {}), SAVE_DEBOUNCE_MS);
+    },
+    editorProps: {
+      // Memos are scribbles, not documents: no browser spellcheck squiggles.
+      attributes: { "aria-label": t("note.placeholder"), spellcheck: "false", autocorrect: "off", autocapitalize: "off" },
+      handlePaste: (_view, event) => {
+        const data = event.clipboardData;
+        const editor = editorRef.current;
+        if (!data || !editor) return false;
+        const plain = data.getData("text/plain");
+        // Plain Markdown (no rich HTML alongside it) is converted into formatted content.
+        if (plain && !data.getData("text/html") && looksLikeMarkdown(plain)) {
+          editor.commands.insertContent(plain, { contentType: "markdown" });
+          return true;
+        }
+        // Text wins when present (e.g. Office copies text + a bitmap of it).
+        if (plain) return false;
+        return insertImages(editor, [...data.files], runImageTask);
+      },
+      // Ctrl+click opens a link in the default browser / mail client (never inside the note).
+      handleClick: (_view, _pos, event) => {
+        if (!(event.ctrlKey || event.metaKey)) return false;
+        const href = (event.target as HTMLElement | null)?.closest("a")?.getAttribute("href");
+        if (!href || !isOpenableUrl(href)) return false;
+        event.preventDefault();
+        api.noteOpenUrl(href).catch((e) => setActionError(errorText(e)));
+        return true;
+      },
+      handleDrop: (view, event) => {
+        const files = [...(event.dataTransfer?.files ?? [])];
+        const pos = view.posAtCoords({ left: event.clientX, top: event.clientY })?.pos;
+        return editorRef.current ? insertImages(editorRef.current, files, runImageTask, pos) : false;
+      },
+    },
+  });
+  editorRef.current = editor;
+
+  useEffect(() => {
+    if (!editor) return;
+    let disposed = false;
+    const loadContent = async () => {
+      ready.current = false;
+      editor.setEditable(false, false);
+      const [n, recovery] = await Promise.all([api.noteGet(id), api.noteDraftGet(id, nativeSession.current)]);
+      if (disposed) return;
+      if (!recovery || !Object.prototype.hasOwnProperty.call(recovery, "checkpoint") || (recovery.localAfter !== null
+        && (!Number.isSafeInteger(recovery.localAfter) || recovery.localAfter < 0))) {
+        throw new Error("invalid_native_recovery_state");
+      }
+      setNote(n);
+      let local: NoteDraft | null = null;
+      try { local = readDraft(localStorage.getItem(draftKey)); } catch { /* native journal remains available */ }
+      const persisted = recovery.checkpoint;
+      const native = persisted ? readDraft(JSON.stringify(persisted.draft)) : null;
+      if (persisted && !native) throw new Error("invalid_native_draft");
+      const draft = recoveryDraft(local, native, recovery.localAfter);
+      draftClock.current = Math.max(local?.at ?? 0, native?.at ?? 0, recovery.localAfter ?? 0);
+      // Only the ACK for the latest revision clears the checkpoint. A previous
+      // delayed write can commit after this draft's timestamp, so DB time cannot
+      // decide whether a remaining draft contains unsaved user input.
+      const initialTitle = draft?.title ?? n.title;
+      titleRef.current = initialTitle;
+      setTitle(initialTitle);
+      editor.commands.setContent(parseDoc(draft?.doc ?? n.doc), { emitUpdate: false });
+      ready.current = true;
+      // TipTap emits an update for setEditable by default. Lock/unlock is not
+      // user input and must not replace recovery state or create a blank draft.
+      editor.setEditable(activeFlush.current === null, false);
+      setLoadFailed(false);
+      setSaveError(null);
+      if (draft) {
+        setDraftRecovered(true);
+        session.update(draft);
+      }
+      if (document.hasFocus() && !n.contentText && n.doc.length < 80) editor?.commands.focus("end");
+    };
+    const load = async () => {
+      try {
+        await loadContent();
+      } catch (error) {
+        if (!disposed) setLoadFailed(true);
+        throw error;
+      }
+    };
+    reloadRef.current = load;
+    void load().then(() => { if (!disposed) return save(); }).catch((error) => { if (!disposed) setSaveError(saveFailure(error)); });
+    return () => { disposed = true; ready.current = false; reloadRef.current = null; };
+  }, [id, editor, draftKey, session, save]);
+
+  // Flush pending edits when the note loses focus. `beforeunload` is best effort only;
+  // closing the window goes through `note://flush` below.
+  // Track window focus so the title bar can fade out while the note is inactive.
+  const [active, setActive] = useState(() => document.hasFocus());
+  useEffect(() => {
+    const on = () => setActive(true);
+    const off = () => setActive(false);
+    window.addEventListener("focus", on);
+    window.addEventListener("blur", off);
+    return () => {
+      window.removeEventListener("focus", on);
+      window.removeEventListener("blur", off);
+    };
+  }, []);
+
+  useEffect(() => {
+    const onLeave = () => void flush().catch(() => {});
+    window.addEventListener("blur", onLeave);
+    window.addEventListener("beforeunload", onLeave);
+    return () => {
+      window.removeEventListener("blur", onLeave);
+      window.removeEventListener("beforeunload", onLeave);
+    };
+  }, [flush]);
+
+  // Every close entry point uses a correlated ACK. Only the backend destroys windows.
+  useEffect(() => {
+    const off = listen<{ id: number; request: number }>("note://flush", async (e) => {
+      if (e.payload.id !== id) return;
+      const request = e.payload.request;
+      activeFlush.current = request;
+      setFrozen(true);
+      editorRef.current?.setEditable(false, false);
+      try {
+        await flush();
+        if (activeFlush.current !== request) return;
+        await invoke("note_flush_ack", { id, request, success: true });
+      } catch (error) {
+        if (activeFlush.current !== request) return;
+        activeFlush.current = null;
+        setSaveError(session.failedTasks.length ? t("note.uploadFailed", { name: session.failedTasks[0].split(":").slice(1).join(":") }) : saveFailure(error));
+        setFrozen(false);
+        editorRef.current?.setEditable(ready.current, false);
+        await invoke("note_flush_ack", { id, request, success: false }).catch(() => {});
+      }
+    });
+    const resume = listen<{ timeout?: boolean }>("note://resume", (e) => {
+      activeFlush.current = null;
+      setFrozen(false);
+      editorRef.current?.setEditable(ready.current, false);
+      if (e.payload?.timeout) setSaveError(t("note.saveTimeout"));
+    });
+    const listening = flushListening.current;
+    void Promise.all([off, resume]).then(() => listening?.resolve(), () => listening?.resolve());
+    return () => { activeFlush.current = null; void off.then((f) => f()); void resume.then((f) => f()); };
+  }, [id, flush, session]);
+
+  useEffect(() => {
+    let disposed = false;
+    let changed = false;
+    const apply = (s: AppSettings) => {
+      if (!disposed) setSnap(s.noteSnap !== false);
+    };
+    const off = listen<AppSettings>("settings://changed", (e) => { changed = true; apply(e.payload); });
+    void off.then(() => settingsApi.getAll()).then((s) => { if (!changed) apply(s); }).catch(() => {});
+    return () => { disposed = true; void off.then((f) => f()); };
+  }, []);
+
+  useEffect(() => {
+    const off = listen<{ id: number; open: boolean }>("notepanel://state", (e) => {
+      if (e.payload.id === id) setPanelOpen(e.payload.open);
+    });
+    return () => { void off.then((f) => f()); };
+  }, [id]);
+
+  useEffect(() => {
+    let generation = 0;
+    let disposed = false;
+    const refresh = async () => {
+      const request = ++generation;
+      const titleAtRequest = titleRef.current;
+      const wasDirty = session.dirty;
+      try {
+        const n = await api.noteGet(id);
+        if (disposed || request !== generation) return;
+        setNote((prev) =>
+          prev
+            ? { ...prev, title: n.title, color: n.color, alwaysOnTop: n.alwaysOnTop, desk: n.desk, bgHash: n.bgHash, bgChoices: n.bgChoices, bgTint: n.bgTint, bgBlur: n.bgBlur, bgPos: n.bgPos, bgTransparent: n.bgTransparent, bgOpacity: n.bgOpacity, bgLocked: n.bgLocked }
+            : n,
+        );
+        // Renamed from the library: update the field unless the user is typing in it.
+        if (!wasDirty && !session.dirty && titleRef.current === titleAtRequest && document.activeElement?.tagName !== "INPUT") {
+          setTitle(n.title);
+          titleRef.current = n.title;
+        }
+      } catch (error) { if (!disposed && request === generation) setSaveError(errorText(error)); }
+    };
+    refreshNoteRef.current = refresh;
+    const off = listen<{ id: number }>("note://changed", (e) => {
+      if (e.payload.id === id) void refresh();
+    });
+    return () => { disposed = true; refreshNoteRef.current = null; void off.then((f) => f()); };
+  }, [id, session]);
+
+  const patch = async (p: NotePatch) => { await api.notePatch(id, p); await refreshNoteRef.current?.(); };
+  const runAction = (work: Promise<unknown>) => {
+    setActionError(null);
+    void work.catch((e) => setActionError(errorText(e)));
+  };
+
+  useEffect(() => {
+    if (!imgMenu) return;
+    const onKey = (e: KeyboardEvent) => e.key === "Escape" && setImgMenu(null);
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
+  }, [imgMenu]);
+  const onBodyContextMenu = (e: React.MouseEvent) => {
+    const img = (e.target as HTMLElement).closest?.("img");
+    const hash = blobHashOf(img?.getAttribute("src"));
+    if (!img || !hash) return;
+    e.preventDefault();
+    const zoom = uiZoom();
+    const [w, h] = [window.innerWidth / zoom, window.innerHeight / zoom];
+    setImgMenu({ x: Math.max(4, Math.min(e.clientX / zoom, w - 214)), y: Math.max(4, Math.min(e.clientY / zoom, h - 84)), hash, img });
+  };
+  /** Makes an image in the note the background; `move` also removes it from the text. */
+  const imageToBackground = async (move: boolean) => {
+    const target = imgMenu;
+    setImgMenu(null);
+    if (!target) return;
+    try {
+      await patch({ background: target.hash });
+    } catch (e) {
+      setActionError(errorText(e));
+      return;
+    }
+    const editor = editorRef.current;
+    if (!move || !editor) return;
+    let guess = 0;
+    try {
+      guess = editor.view.posAtDOM(target.img, 0);
+    } catch {
+      // detached node: fall back to the first matching image
+    }
+    let best = -1;
+    editor.state.doc.descendants((node, pos) => {
+      if (node.type.name === "image" && blobHashOf(node.attrs.src as string) === target.hash) {
+        if (best < 0 || Math.abs(pos - guess) < Math.abs(best - guess)) best = pos;
+      }
+    });
+    if (best >= 0) editor.chain().focus().setNodeSelection(best).deleteSelection().run();
+  };
+  const saveTitle = (value: string) => {
+    titleRef.current = value;
+    remember();
+    window.clearTimeout(saveTimer.current);
+    saveTimer.current = window.setTimeout(() => void save().catch(() => {}), 400);
+  };
+  const hide = async () => {
+    try { await api.noteHide(id); } catch (error) { setSaveError((previous) => previous ?? saveFailure(error)); }
+  };
+  const pinned = Boolean(note?.desk);
+  /** Opens the settings popup beside the note, or closes it. The backend owns that window.
+   *  Pressing the button takes the focus from an open popup, which closes it before the
+   *  click arrives; so what the press means is decided when the pointer goes down. */
+  const panelOpenAtPress = useRef(false);
+  const togglePanel = (byPointer: boolean) => {
+    const wasOpen = byPointer ? panelOpenAtPress.current : panelOpen;
+    runAction(api.notePanelToggle(id, !wasOpen).then((open) => { if (!open) setPanelOpen(false); }));
+  };
+
+  const color = note?.color ?? "yellow";
+  const opacity = loadFailed ? 100 : backgroundOpacity(note);
+  const transparent = opacity < 100;
+  const hideBackground = Boolean(note?.bgTransparent && !loadFailed);
+  const hasBg = !hideBackground && Boolean(effectiveBackground(note));
+  const canPresent = Boolean(note || loadFailed);
+  useLayoutEffect(() => {
+    if (!themeVersion || !canPresent || !surfaceRef.current) return;
+    let disposed = false;
+    const computed = getComputedStyle(surfaceRef.current).backgroundColor;
+    const channels = computed.match(/^rgba?\(\s*(\d+)[,\s]+(\d+)[,\s]+(\d+)/);
+    const rgb = channels ? channels.slice(1, 4).map(Number) : [255, 247, 209];
+    // Serialize native surface changes so an older theme/transparency update cannot
+    // arrive last. A hidden WebView need not produce animation frames to become ready.
+    const generation = (window as Window & { __PEBBLE_NOTE_GENERATION__?: string }).__PEBBLE_NOTE_GENERATION__;
+    const next = surfaceQueue.current.catch(() => {}).then(async () => {
+      await flushListening.current?.promise;
+      // A transient native controller failure must not strand the first hidden
+      // window behind an inaccessible retry button. Keep retries bounded.
+      for (let attempt = 0; attempt < 3; attempt++) {
+        if (disposed) return;
+        try {
+          await invoke("note_surface_ready", { generation, color: transparent ? null : rgb });
+          break;
+        } catch (error) {
+          if (attempt === 2) throw error;
+          await new Promise((resolve) => window.setTimeout(resolve, 100 * (attempt + 1)));
+        }
+      }
+      if (!disposed) setSurfaceError(null);
+    });
+    surfaceQueue.current = next;
+    void next.catch((error) => { if (!disposed) setSurfaceError(errorText(error)); });
+    return () => { disposed = true; };
+  }, [themeVersion, canPresent, color, transparent, surfaceRetry]);
+  return (
+    <div
+      ref={surfaceRef}
+      data-note-surface
+      role="main"
+      className={`${styles.note} ${hasBg ? styles.hasBg : ""} ${transparent ? styles.clearSurface : ""} ${hideBackground ? styles.transparent : ""} ${active || panelOpen ? "" : styles.inactive}`}
+      inert={frozen}
+      aria-busy={frozen}
+      style={noteColorStyle(color)}
+      onMouseDown={() => {
+        if (imgMenu) setImgMenu(null);
+      }}
+    >
+      {!hideBackground && <BackgroundLayer note={note} opacity={opacity} />}
+      <div className={styles.bar} data-tauri-drag-region title={snap ? t("note.snapHint") : undefined} onDoubleClick={(e) => e.preventDefault()}>
+        {/* The field is only as wide as its text, so the rest of the bar stays free for dragging. */}
+        <span className={styles.titleBox} data-value={title || t("note.titlePlaceholder")}>
+          <input
+            className={styles.title}
+            size={1}
+            value={title}
+            disabled={frozen || !ready.current}
+            aria-label={t("note.titleLabel")}
+            placeholder={t("note.titlePlaceholder")}
+            maxLength={100}
+            spellCheck={false}
+            onChange={(e) => {
+              setTitle(e.target.value);
+              saveTitle(e.target.value);
+            }}
+            onKeyDown={(e) => {
+              if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return;
+              if (e.key === "Enter") {
+                e.preventDefault();
+                editorRef.current?.commands.focus("start");
+              }
+            }}
+          />
+        </span>
+        <span className={styles.spacer} data-tauri-drag-region />
+        {(pinned || note?.alwaysOnTop) && (
+          <span className={styles.chip} data-tauri-drag-region data-note-place={pinned ? "desk" : "top"}
+            title={t(pinned ? "note.panel.placeDeskHint" : "note.panel.placeTopHint")}>
+            <WindowControlIcon kind={pinned ? "magnet" : "top"} />
+            <span>{t(pinned ? "note.panel.placeDesk" : "note.panel.placeTop")}</span>
+          </span>
+        )}
+        {/* The list of every note, hidden ones included: people looked for it on the note itself. */}
+        <button type="button" className={styles.library} title={t("note.library")} aria-label={t("note.library")}
+          onClick={() => runAction(api.openPanel("library"))}>
+          <WindowControlIcon kind="library" />
+        </button>
+        <button
+          type="button"
+          className={styles.settings}
+          title={t("note.settingsTip")}
+          aria-label={t("note.settingsTip")}
+          aria-haspopup="dialog"
+          aria-expanded={panelOpen}
+          disabled={!note}
+          onPointerDown={() => { panelOpenAtPress.current = panelOpen; }}
+          onClick={(e) => togglePanel(e.detail > 0)}
+        >
+          <WindowControlIcon kind="settings" />
+          <span>{t("note.settings")}</span>
+        </button>
+        <button type="button" title={t("note.hideTip")} aria-label={t("note.hideTip")} onClick={hide}><WindowControlIcon kind="close" /></button>
+      </div>
+
+      {actionError && (
+        <div className={styles.saveError} role="alert">
+          <span>{actionError}</span>
+          <button type="button" onClick={() => setActionError(null)}>{t("common.dismiss")}</button>
+        </div>
+      )}
+      {surfaceError && (
+        <div className={styles.saveError} role="alert">
+          <span>{surfaceError}</span>
+          <button type="button" onClick={() => setSurfaceRetry((previous) => previous + 1)}>{t("common.retry")}</button>
+        </div>
+      )}
+      {saveError && (
+        <div className={styles.saveError} role="alert">
+          <span>{saveError}</span>
+          <button type="button" onClick={() => void (async () => {
+            if (!ready.current) await reloadRef.current?.();
+            await flush();
+            setSaveError(null);
+          })().catch((error) => setSaveError(saveFailure(error)))}>{t("note.retrySave")}</button>
+        </div>
+      )}
+      {imageFailures.length > 0 && (
+        <div className={styles.saveError} role="alert">
+          <span>{imageFailures.map((key) => t("note.uploadFailed", { name: key.split(":").slice(1).join(":") })).join(" · ")}</span>
+          <button type="button" onClick={() => void session.retryTasks().then(() => flush()).catch(() => {}).finally(() => setImageFailures(session.failedTasks))}>{t("note.retryImages")}</button>
+          <button type="button" onClick={() => { session.discardFailedTasks(); setImageFailures([]); setSaveError(null); }}>{t("note.discardImages")}</button>
+        </div>
+      )}
+      {/* Background persistence must not insert/remove a row above the editor on
+          each keystroke. Only a close/flush that freezes editing needs progress. */}
+      {frozen && <div className={styles.saveState} role="status">{t("note.saving")}</div>}
+      {draftRecovered && !frozen && <div className={styles.saveState} role="status">{t("note.draftRecovered")}</div>}
+
+      {imgMenu && (
+        <div className={`${styles.menu} ${styles.imgMenu}`} style={{ left: imgMenu.x, top: imgMenu.y }} onMouseDown={(e) => e.stopPropagation()}>
+          <button type="button" className={styles.mi} onClick={() => imageToBackground(false)}><IconLabel text={t("note.img.setBackground")} /></button>
+          <button type="button" className={styles.mi} onClick={() => imageToBackground(true)}><IconLabel text={t("note.img.moveToBackground")} /></button>
+        </div>
+      )}
+
+      <EditorContent editor={editor} className={styles.body} onContextMenu={onBodyContextMenu} />
+      {note && <ItemShelf noteId={id} onError={setActionError} />}
+      {editor && <Toolbar editor={editor} />}
+    </div>
+  );
+}

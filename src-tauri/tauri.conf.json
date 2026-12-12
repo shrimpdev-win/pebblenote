@@ -1,0 +1,52 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "PebbleNote",
+  "mainBinaryName": "PebbleNote",
+  "version": "0.3.0",
+  "identifier": "com.pebblenote.app",
+  "build": {
+    "beforeDevCommand": "pnpm dev",
+    "devUrl": "http://localhost:1420",
+    "beforeBuildCommand": "pnpm build",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [],
+    "security": {
+      "csp": "default-src 'self' ipc: http://ipc.localhost; img-src 'self' mmblob: http://mmblob.localhost data:; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'; form-action 'none'"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["nsis"],
+    "publisher": "pebblenote",
+    "copyright": "Copyright © 2026 shrimpdev",
+    "homepage": "https://shrimpdev.win/en/programs/pebblenote/",
+    "shortDescription": "Clipboard history and desktop sticky notes",
+    "longDescription": "Find what you copied and keep your notes on the desktop. PebbleNote combines searchable clipboard history with customizable sticky notes.",
+    "resources": {
+      "../THIRD-PARTY-NOTICES.txt": "THIRD-PARTY-NOTICES.txt",
+      "../LICENSE": "LICENSE.txt"
+    },
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.icns",
+      "icons/icon.ico"
+    ],
+    "windows": {
+      "webviewInstallMode": { "type": "downloadBootstrapper" },
+      "nsis": {
+        "installMode": "currentUser",
+        "languages": ["Korean", "English"],
+        "installerIcon": "icons/icon.ico",
+        "uninstallerIcon": "icons/icon.ico",
+        "headerImage": "windows/assets/installer-header.bmp",
+        "sidebarImage": "windows/assets/installer-sidebar.bmp",
+        "uninstallerHeaderImage": "windows/assets/installer-header.bmp",
+        "installerHooks": "windows/installer-hooks.nsh"
+      }
+    }
+  }
+}

@@ -1,0 +1,141 @@
+/* Design tokens from design/01-fluent-mica.html (PRD §9). */
+:root {
+  --accent: #2058d4;
+  --on-accent: #ffffff;
+  --danger-text: #b42318;
+  --text: #1b1b1f;
+  --sub: #5f6370;
+  --line: rgba(0, 0, 0, 0.08);
+  --panel: rgba(249, 249, 251, 0.78);
+  --card: rgba(255, 255, 255, 0.85);
+  --panel-solid: #f9f9fb;
+  --panel-border: rgba(0, 0, 0, 0.1);
+  --input-bg: #fff;
+  --hover: rgba(0, 0, 0, 0.05);
+  --accent-soft: rgba(43, 108, 255, 0.12);
+  --line-strong: rgba(0, 0, 0, 0.18);
+  --code-bg: #f1f3f7;
+  --kbd-border: #c9ccd4;
+  --window-bg: #f3f3f6;
+  --panel-bg: var(--panel-solid);
+  --border-w: 1px;
+  --shadow-panel: 0 6px 20px rgba(0, 0, 0, 0.22);
+  --shadow-card: none;
+  --font-note: var(--font);
+  --note-text: #1b1b1f;
+  --note-muted: #34302d;
+  --note-link: #112659;
+  --note-bar-border: none;
+  --radius-panel: 12px;
+  --radius-card: 8px;
+  --radius-btn: 6px;
+  --font: "Segoe UI Variable", "Segoe UI", "Malgun Gothic", sans-serif;
+  --font-mono: "Cascadia Code", Consolas, monospace;
+
+  --note-yellow: #fff7d1; --note-yellow-bar: #fde98b;
+  --note-blue: #e3efff;   --note-blue-bar: #b9d4ff;
+  --note-pink: #ffe4f0;   --note-pink-bar: #ffc2dd;
+  --note-green: #e4f7e1;  --note-green-bar: #bfe8b6;
+  --note-purple: #efe6ff; --note-purple-bar: #d4c2ff;
+  --note-gray: #f0f0f2;   --note-gray-bar: #d6d7db;
+  /* Informative (not error) banners: paused capture, shortcut clashes. */
+  --warn-bg: rgba(255, 184, 0, 0.16);
+  --warn-text: #7a4d00;
+  --toast-bg: rgba(30, 30, 34, 0.92);
+  --toast-text: #ffffff;
+  --toast-action: #9cc3ff;
+  /* Native controls (select popups, checkboxes, number spinners) follow the theme. */
+  color-scheme: light;
+}
+
+/* Dark theme: explicit choice (settings) or system preference unless forced light. */
+:root[data-theme="dark"] {
+  --accent: #6b9bff;
+  --on-accent: #11151d;
+  --danger-text: #ff9b96;
+  --text: #f3f3f5;
+  --sub: #a2a6b0;
+  --line: rgba(255, 255, 255, 0.08);
+  --panel: rgba(32, 32, 36, 0.78);
+  --card: rgba(255, 255, 255, 0.05);
+  --panel-solid: #202024;
+  --panel-border: rgba(255, 255, 255, 0.1);
+  --input-bg: #2b2b30;
+  --hover: rgba(255, 255, 255, 0.06);
+  --accent-soft: rgba(107, 155, 255, 0.16);
+  --line-strong: rgba(255, 255, 255, 0.2);
+  --code-bg: #2b2b30;
+  --kbd-border: #4a4a52;
+  --window-bg: #1c1c1f;
+  --warn-bg: rgba(255, 184, 0, 0.14);
+  --warn-text: #ffd27a;
+  --toast-bg: rgba(58, 58, 64, 0.96);
+  color-scheme: dark;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --accent: #6b9bff;
+    --on-accent: #11151d;
+    --danger-text: #ff9b96;
+    --text: #f3f3f5;
+    --sub: #a2a6b0;
+    --line: rgba(255, 255, 255, 0.08);
+    --panel: rgba(32, 32, 36, 0.78);
+    --card: rgba(255, 255, 255, 0.05);
+    --panel-solid: #202024;
+    --panel-border: rgba(255, 255, 255, 0.1);
+    --input-bg: #2b2b30;
+    --hover: rgba(255, 255, 255, 0.06);
+    --accent-soft: rgba(107, 155, 255, 0.16);
+    --line-strong: rgba(255, 255, 255, 0.2);
+    --code-bg: #2b2b30;
+    --kbd-border: #4a4a52;
+    --window-bg: #1c1c1f;
+    --warn-bg: rgba(255, 184, 0, 0.14);
+    --warn-text: #ffd27a;
+    --toast-bg: rgba(58, 58, 64, 0.96);
+    color-scheme: dark;
+  }
+}
+
+/* Optional Windows 11 Mica backdrop (library/settings, Fluent only; set by lib/theme.ts).
+   The native backdrop replaces the window color; panels become translucent over it. */
+:root[data-mica] {
+  --window-bg: transparent;
+  --panel-solid: rgba(255, 255, 255, 0.55);
+  --panel-bg: rgba(255, 255, 255, 0.55);
+}
+:root[data-mica][data-theme="dark"] {
+  --panel-solid: rgba(255, 255, 255, 0.05);
+  --panel-bg: rgba(255, 255, 255, 0.05);
+}
+@media (prefers-color-scheme: dark) {
+  :root[data-mica]:not([data-theme="light"]) {
+    --panel-solid: rgba(255, 255, 255, 0.05);
+    --panel-bg: rgba(255, 255, 255, 0.05);
+  }
+}
+
+* { box-sizing: border-box; margin: 0; padding: 0; }
+html, body, #root { height: 100%; }
+#root { container-type: inline-size; }
+body { font-family: var(--font); color: var(--text); font-size: 13px; background: transparent; }
+
+/* Slim, track-less scrollbars everywhere (WebView2 / Chromium). */
+::-webkit-scrollbar { width: 8px; height: 8px; }
+::-webkit-scrollbar-track { background: transparent; }
+::-webkit-scrollbar-button { display: none; height: 0; width: 0; }
+::-webkit-scrollbar-thumb {
+  background: var(--line-strong);
+  border-radius: 8px;
+  border: 2px solid transparent;
+  background-clip: padding-box;
+}
+::-webkit-scrollbar-thumb:hover { background-color: var(--sub); }
+::-webkit-scrollbar-corner { background: transparent; }
+
+/* Respect the Windows "Animation effects" switch. Timed fades that only hide a hint keep running. */
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { transition-duration: 0.01ms !important; scroll-behavior: auto !important; }
+}
