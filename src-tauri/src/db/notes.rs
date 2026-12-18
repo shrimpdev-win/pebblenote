@@ -304,6 +304,16 @@ pub fn active_window(conn: &Connection, id: i64) -> AppResult<Option<WindowState
         [id], window_from_row).optional()?)
 }
 
+/// Live single-note check for restoration/reconciliation: only returns a note that is
+/// still open (`visible = 1`) and not trashed (`deleted_at IS NULL`).
+pub fn visible_window(conn: &Connection, id: i64) -> AppResult<Option<WindowState>> {
+    Ok(conn.query_row(
+        &format!("SELECT {WINDOW_COLUMNS} FROM notes WHERE id = ?1 AND visible = 1 AND deleted_at IS NULL"),
+        [id],
+        window_from_row,
+    ).optional()?)
+}
+
 /// A hidden note is still active; a trashed or missing note cannot write a checkpoint.
 pub fn active_identity(conn: &Connection, id: i64) -> AppResult<Option<NoteIdentity>> {
     Ok(conn.query_row("SELECT id, created_at FROM notes WHERE id = ?1 AND deleted_at IS NULL", [id],

@@ -15,6 +15,14 @@ import { cssRgbHex, noteColorStyle } from "../lib/colors";
 import { SaveSession, readDraft, recoveryDraft, type NoteDraft } from "./save-session";
 import { errorText } from "../lib/errors";
 import { IconLabel } from "../lib/IconLabel";
+import {
+  BOOT_HYDRATION_RETRY_DELAYS,
+  isRetryAborted,
+  readNoteGeneration,
+  RetryAbortedError,
+  retryWithBackoff,
+  SURFACE_READY_RETRY_DELAYS,
+} from "../lib/retry";
 
 const SAVE_DEBOUNCE_MS = 500;
 /** The recovery snapshot (JSON, text, Markdown) is built at most this often while typing. */
@@ -486,10 +494,19 @@ export default function Note({ id, themeVersion }: { id: number; themeVersion: n
   useEffect(() => {
     if (!editor) return;
     let disposed = false;
-    const loadContent = async () => {
+    const controller = new AbortController();
+    const fetchInitial = (retryTransient: boolean) => {
+      const read = () => Promise.all([api.noteGet(id), api.noteDraftGet(id, nativeSession.current)]);
+      if (!retryTransient) return read();
+      return retryWithBackoff(read, {
+        delays: BOOT_HYDRATION_RETRY_DELAYS,
+        signal: controller.signal,
+      });
+    };
+    const loadContent = async (retryTransient: boolean) => {
       ready.current = false;
       editor.setEditable(false, false);
-      const [n, recovery] = await Promise.all([api.noteGet(id), api.noteDraftGet(id, nativeSession.current)]);
+      const [n, recovery] = await fetchInitial(retryTransient);
       if (disposed) return;
       if (!recovery || !Object.prototype.hasOwnProperty.call(recovery, "checkpoint") || (recovery.localAfter !== null
         && (!Number.isSafeInteger(recovery.localAfter) || recovery.localAfter < 0))) {
@@ -522,17 +539,20 @@ export default function Note({ id, themeVersion }: { id: number; themeVersion: n
       }
       if (document.hasFocus() && !n.contentText && n.doc.length < 80) editor?.commands.focus("end");
     };
-    const load = async () => {
+    const load = async (retryTransient = false) => {
       try {
-        await loadContent();
+        await loadContent(retryTransient);
       } catch (error) {
-        if (!disposed) setLoadFailed(true);
+        if (disposed || isRetryAborted(error)) return;
+        setLoadFailed(true);
         throw error;
       }
     };
-    reloadRef.current = load;
-    void load().then(() => { if (!disposed) return save(); }).catch((error) => { if (!disposed) setSaveError(saveFailure(error)); });
-    return () => { disposed = true; ready.current = false; reloadRef.current = null; };
+    reloadRef.current = () => load(false);
+    void load(true).then(() => { if (!disposed) return save(); }).catch((error) => {
+      if (!disposed && !isRetryAborted(error)) setSaveError(saveFailure(error));
+    });
+    return () => { disposed = true; controller.abort(); ready.current = false; reloadRef.current = null; };
   }, [id, editor, draftKey, session, save]);
 
   // Flush pending edits when the note loses focus. `beforeunload` is best effort only;
@@ -562,45 +582,79 @@ export default function Note({ id, themeVersion }: { id: number; themeVersion: n
 
   // Every close entry point uses a correlated ACK. Only the backend destroys windows.
   useEffect(() => {
-    const off = listen<{ id: number; request: number }>("note://flush", async (e) => {
-      if (e.payload.id !== id) return;
-      const request = e.payload.request;
-      activeFlush.current = request;
-      setFrozen(true);
-      editorRef.current?.setEditable(false, false);
-      try {
-        await flush();
-        if (activeFlush.current !== request) return;
-        await invoke("note_flush_ack", { id, request, success: true });
-      } catch (error) {
-        if (activeFlush.current !== request) return;
+    let disposed = false;
+    const controller = new AbortController();
+    let unlistenFlush: (() => void) | undefined;
+    let unlistenResume: (() => void) | undefined;
+    const subscribe = async <T,>(event: string, handler: (event: { payload: T }) => void) => {
+      const stop = await retryWithBackoff(() => listen<T>(event, handler), {
+        delays: BOOT_HYDRATION_RETRY_DELAYS,
+        signal: controller.signal,
+      });
+      if (disposed) {
+        stop();
+        return undefined;
+      }
+      return stop;
+    };
+    const listening = flushListening.current;
+    void Promise.all([
+      subscribe<{ id: number; request: number }>("note://flush", async (e) => {
+        if (e.payload.id !== id) return;
+        const request = e.payload.request;
+        activeFlush.current = request;
+        setFrozen(true);
+        editorRef.current?.setEditable(false, false);
+        try {
+          await flush();
+          if (activeFlush.current !== request) return;
+          await invoke("note_flush_ack", { id, request, success: true });
+        } catch (error) {
+          if (activeFlush.current !== request) return;
+          activeFlush.current = null;
+          setSaveError(session.failedTasks.length ? t("note.uploadFailed", { name: session.failedTasks[0].split(":").slice(1).join(":") }) : saveFailure(error));
+          setFrozen(false);
+          editorRef.current?.setEditable(ready.current, false);
+          await invoke("note_flush_ack", { id, request, success: false }).catch(() => {});
+        }
+      }).then((stop) => { unlistenFlush = stop; }),
+      subscribe<{ timeout?: boolean }>("note://resume", (e) => {
         activeFlush.current = null;
-        setSaveError(session.failedTasks.length ? t("note.uploadFailed", { name: session.failedTasks[0].split(":").slice(1).join(":") }) : saveFailure(error));
         setFrozen(false);
         editorRef.current?.setEditable(ready.current, false);
-        await invoke("note_flush_ack", { id, request, success: false }).catch(() => {});
-      }
+        if (e.payload?.timeout) setSaveError(t("note.saveTimeout"));
+      }).then((stop) => { unlistenResume = stop; }),
+    ]).catch(() => {}).finally(() => {
+      if (!disposed) listening?.resolve();
     });
-    const resume = listen<{ timeout?: boolean }>("note://resume", (e) => {
+    return () => {
+      disposed = true;
+      controller.abort();
       activeFlush.current = null;
-      setFrozen(false);
-      editorRef.current?.setEditable(ready.current, false);
-      if (e.payload?.timeout) setSaveError(t("note.saveTimeout"));
-    });
-    const listening = flushListening.current;
-    void Promise.all([off, resume]).then(() => listening?.resolve(), () => listening?.resolve());
-    return () => { activeFlush.current = null; void off.then((f) => f()); void resume.then((f) => f()); };
+      unlistenFlush?.();
+      unlistenResume?.();
+    };
   }, [id, flush, session]);
 
   useEffect(() => {
     let disposed = false;
     let changed = false;
+    const controller = new AbortController();
     const apply = (s: AppSettings) => {
       if (!disposed) setSnap(s.noteSnap !== false);
     };
-    const off = listen<AppSettings>("settings://changed", (e) => { changed = true; apply(e.payload); });
-    void off.then(() => settingsApi.getAll()).then((s) => { if (!changed) apply(s); }).catch(() => {});
-    return () => { disposed = true; void off.then((f) => f()); };
+    const off = listen<AppSettings>("settings://changed", (e) => {
+      changed = true;
+      controller.abort();
+      apply(e.payload);
+    });
+    void off.catch(() => {}).then(() =>
+      retryWithBackoff(() => settingsApi.getAll(), {
+        delays: BOOT_HYDRATION_RETRY_DELAYS,
+        signal: controller.signal,
+      }),
+    ).then((s) => { if (!disposed && !changed) apply(s); }).catch(() => {});
+    return () => { disposed = true; controller.abort(); void off.then((f) => f()).catch(() => {}); };
   }, []);
 
   useEffect(() => {
@@ -712,35 +766,39 @@ export default function Note({ id, themeVersion }: { id: number; themeVersion: n
   const hideBackground = Boolean(note?.bgTransparent && !loadFailed);
   const hasBg = !hideBackground && Boolean(effectiveBackground(note));
   const canPresent = Boolean(note || loadFailed);
+  const generation = readNoteGeneration();
   useLayoutEffect(() => {
     if (!themeVersion || !canPresent || !surfaceRef.current) return;
     let disposed = false;
+    const controller = new AbortController();
     const computed = getComputedStyle(surfaceRef.current).backgroundColor;
     const channels = computed.match(/^rgba?\(\s*(\d+)[,\s]+(\d+)[,\s]+(\d+)/);
     const rgb = channels ? channels.slice(1, 4).map(Number) : [255, 247, 209];
     // Serialize native surface changes so an older theme/transparency update cannot
     // arrive last. A hidden WebView need not produce animation frames to become ready.
-    const generation = (window as Window & { __PEBBLE_NOTE_GENERATION__?: string }).__PEBBLE_NOTE_GENERATION__;
     const next = surfaceQueue.current.catch(() => {}).then(async () => {
       await flushListening.current?.promise;
-      // A transient native controller failure must not strand the first hidden
-      // window behind an inaccessible retry button. Keep retries bounded.
-      for (let attempt = 0; attempt < 3; attempt++) {
-        if (disposed) return;
-        try {
-          await invoke("note_surface_ready", { generation, color: transparent ? null : rgb });
-          break;
-        } catch (error) {
-          if (attempt === 2) throw error;
-          await new Promise((resolve) => window.setTimeout(resolve, 100 * (attempt + 1)));
-        }
-      }
-      if (!disposed) setSurfaceError(null);
+      if (disposed || controller.signal.aborted) return;
+      // A transient native controller failure during boot must not strand a hidden
+      // window behind an inaccessible retry button. Back off over several seconds
+      // and cancel immediately on unmount, state updates, or generation changes.
+      await retryWithBackoff(async () => {
+        if (disposed || readNoteGeneration() !== generation) throw new RetryAbortedError();
+        await invoke("note_surface_ready", { generation, color: transparent ? null : rgb });
+      }, {
+        delays: SURFACE_READY_RETRY_DELAYS,
+        signal: controller.signal,
+      });
+      if (!disposed && readNoteGeneration() === generation) setSurfaceError(null);
     });
     surfaceQueue.current = next;
-    void next.catch((error) => { if (!disposed) setSurfaceError(errorText(error)); });
-    return () => { disposed = true; };
-  }, [themeVersion, canPresent, color, transparent, surfaceRetry]);
+    void next.catch((error) => {
+      if (!disposed && !isRetryAborted(error) && readNoteGeneration() === generation) {
+        setSurfaceError(errorText(error));
+      }
+    });
+    return () => { disposed = true; controller.abort(); };
+  }, [themeVersion, canPresent, color, transparent, surfaceRetry, generation]);
   return (
     <div
       ref={surfaceRef}

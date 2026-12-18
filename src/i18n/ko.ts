@@ -241,7 +241,7 @@ export const ko = {
   "settings.general": "화면·글자",
   "settings.background": "메모",
   "settings.autostart": "Windows 시작 시 자동 실행",
-  "settings.autostartHint": "로그인하면 트레이에서 바로 대기합니다.",
+  "settings.autostartHint": "로그인하면 트레이에서 대기하고, 열어 둔 메모를 자동으로 복원합니다.",
   "settings.language": "언어",
   "settings.languageHint": "Windows 기본값은 Windows 표시 언어를 따릅니다.",
   "settings.languageSystem": "Windows 기본값 ({lang})",

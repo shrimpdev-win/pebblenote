@@ -19,9 +19,10 @@ use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook};
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EVENT_SYSTEM_FOREGROUND, GA_ROOT, GetAncestor, GetClassNameW, GetWindowThreadProcessId, HWND_BOTTOM,
-    HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, IsIconic, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_NOZORDER, SetWindowPos, ShowWindow, WINDOWPOS, WINEVENT_OUTOFCONTEXT, WM_NCDESTROY, WM_WINDOWPOSCHANGING,
+    EVENT_SYSTEM_FOREGROUND, GA_ROOT, GetAncestor, GetClassNameW, GetForegroundWindow, GetWindowThreadProcessId,
+    HWND_BOTTOM, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, IsIconic, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SWP_NOZORDER, SetWindowPos, ShowWindow, WINDOWPOS, WINEVENT_OUTOFCONTEXT, WM_NCDESTROY,
+    WM_WINDOWPOSCHANGING,
 };
 
 use crate::db::notes;
@@ -143,9 +144,13 @@ fn set_raised(raised: bool) {
     }
 }
 
-unsafe extern "system" fn foreground_changed(_: HWINEVENTHOOK, _: u32, hwnd: HWND, _: i32, _: i32, _: u32, _: u32) {
+fn initial_raised(shift: Shift) -> bool {
+    matches!(shift, Shift::Raise)
+}
+
+fn inspect_foreground(hwnd: HWND) -> Shift {
     if hwnd.is_invalid() {
-        return;
+        return Shift::Lower;
     }
     let root = unsafe { GetAncestor(hwnd, GA_ROOT) };
     let root = if root.is_invalid() { hwnd } else { root };
@@ -154,7 +159,23 @@ unsafe extern "system" fn foreground_changed(_: HWINEVENTHOOK, _: u32, hwnd: HWN
     let class = String::from_utf16_lossy(&buffer[..len]);
     let mut pid = 0;
     unsafe { GetWindowThreadProcessId(root, Some(&mut pid)) };
-    match shift(&class, pid == unsafe { GetCurrentProcessId() }, is_pinned(root)) {
+    shift(&class, pid == unsafe { GetCurrentProcessId() }, is_pinned(root))
+}
+
+fn sync_current_foreground() {
+    let fg = unsafe { GetForegroundWindow() };
+    let next = inspect_foreground(fg);
+    match next {
+        Shift::Raise | Shift::Lower => set_raised(initial_raised(next)),
+        Shift::Keep => {}
+    }
+}
+
+unsafe extern "system" fn foreground_changed(_: HWINEVENTHOOK, _: u32, hwnd: HWND, _: i32, _: i32, _: u32, _: u32) {
+    if hwnd.is_invalid() {
+        return;
+    }
+    match inspect_foreground(hwnd) {
         Shift::Raise => set_raised(true),
         Shift::Lower => set_raised(false),
         Shift::Keep => {}
@@ -162,6 +183,8 @@ unsafe extern "system" fn foreground_changed(_: HWINEVENTHOOK, _: u32, hwnd: HWN
 }
 
 /// Watches the foreground window on the UI thread, which owns every note window (startup).
+/// Also inspects the current foreground window immediately so `desk = 1` notes restored onto
+/// an already-focused desktop at boot are not forced to `HWND_BOTTOM`.
 pub fn start(app: &AppHandle) {
     let started = app.run_on_main_thread(|| {
         let hook = unsafe {
@@ -170,9 +193,17 @@ pub fn start(app: &AppHandle) {
         if hook.is_invalid() {
             log::warn!("desktop pin: foreground tracking could not start; pinned notes stay behind other windows");
         }
+        sync_current_foreground();
     });
     if let Err(error) = started {
         log::warn!("desktop pin: {error}");
+    }
+}
+
+/// Re-checks the current foreground window on the UI thread (e.g. after session unlock).
+pub(crate) fn sync_foreground(app: &AppHandle) {
+    if let Err(error) = app.run_on_main_thread(sync_current_foreground) {
+        log::warn!("desktop pin sync: {error}");
     }
 }
 
@@ -255,6 +286,9 @@ mod tests {
         // of this app counts as "another window".
         assert_eq!(shift("Tauri Window", true, true), Shift::Keep);
         assert_eq!(shift("Tauri Window", true, false), Shift::Lower);
+        assert!(initial_raised(Shift::Raise));
+        assert!(!initial_raised(Shift::Lower));
+        assert!(!initial_raised(Shift::Keep));
     }
 
     #[test]

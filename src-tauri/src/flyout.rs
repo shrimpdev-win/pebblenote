@@ -198,6 +198,29 @@ pub fn flush_geometry(app: &AppHandle) -> AppResult<()> {
     persist_geometry(&*app.state::<AppState>().pool.get()?, snapshot.saved_position, snapshot.placement.size)
 }
 
+/// Fast best-effort geometry flush for OS session termination (`WM_ENDSESSION` / exit).
+/// Uses a short pool timeout and non-blocking lock acquisition so the UI thread never stalls.
+pub fn flush_geometry_best_effort(app: &AppHandle) {
+    let Some(window) = window(app) else { return };
+    let Some(snapshot) = geometry_snapshot(app, &window) else { return };
+    let Ok(guard) = GEOMETRY_WRITE.try_lock() else {
+        log::warn!("session exit flyout geometry flush: write lock busy");
+        return;
+    };
+    GEOMETRY_GEN.fetch_add(1, Ordering::Relaxed);
+    match app.state::<AppState>().pool.get_timeout(std::time::Duration::from_millis(200)) {
+        Ok(conn) => {
+            if let Err(error) = persist_geometry(&conn, snapshot.saved_position, snapshot.placement.size) {
+                log::warn!("session exit flyout geometry flush: {error}");
+            }
+        }
+        Err(error) => {
+            log::warn!("session exit flyout geometry flush pool: {error}");
+        }
+    }
+    drop(guard);
+}
+
 fn persist_geometry(conn: &r2d2_sqlite::rusqlite::Connection, position: Option<(i32, i32)>, size: [f64; 2]) -> AppResult<()> {
     if size.iter().any(|value| !value.is_finite() || *value <= 0.0) {
         return Err(crate::error::AppError::Other("Invalid clipboard window size".into()));

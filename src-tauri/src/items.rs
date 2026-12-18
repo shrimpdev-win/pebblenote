@@ -272,8 +272,8 @@ fn icon_png(path: &str, size: i32) -> AppResult<Vec<u8>> {
 /// Shell bitmaps are premultiplied BGRA; PNG wants straight RGBA. An icon without any alpha
 /// (old 24-bit icons) is opaque rather than invisible.
 fn straighten(pixels: &mut [u8]) {
-    let opaque = pixels.chunks_exact(4).all(|p| p[3] == 0);
-    for p in pixels.chunks_exact_mut(4) {
+    let opaque = pixels.as_chunks::<4>().0.iter().all(|p| p[3] == 0);
+    for p in pixels.as_chunks_mut::<4>().0 {
         p.swap(0, 2);
         if opaque {
             p[3] = 255;

@@ -10,7 +10,7 @@ Windows용 클립보드 기록 + 바탕화면 메모. 모든 자료는 내 PC에
 
 [![Checks](https://github.com/shrimpdev-win/pebblenote/actions/workflows/check.yml/badge.svg)](https://github.com/shrimpdev-win/pebblenote/actions/workflows/check.yml)
 [![License: GPL-3.0-only](https://img.shields.io/badge/License-GPL--3.0--only-blue.svg)](LICENSE)
-[![Version 0.3.0](https://img.shields.io/badge/version-0.3.0-blue.svg)](https://shrimpdev.win/ko/programs/pebblenote/)
+[![Version 0.3.1](https://img.shields.io/badge/version-0.3.1-blue.svg)](https://shrimpdev.win/ko/programs/pebblenote/)
 ![Stack](https://img.shields.io/badge/stack-Tauri%202%20%C2%B7%20React%2019%20%C2%B7%20Rust-orange.svg)
 ![Platform](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011%20x64-lightgrey.svg)
 

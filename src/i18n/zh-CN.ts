@@ -239,7 +239,7 @@ export const zhCN: Dict = {
   "settings.general": "显示与文字",
   "settings.background": "便笺",
   "settings.autostart": "开机时自动启动",
-  "settings.autostartHint": "登录后立即在系统托盘中待命。",
+  "settings.autostartHint": "登录时在系统托盘中待命，并自动恢复已打开的便笺。",
   "settings.language": "语言",
   "settings.languageHint": "“Windows 默认”将跟随 Windows 显示语言。",
   "settings.languageSystem": "Windows 默认（{lang}）",

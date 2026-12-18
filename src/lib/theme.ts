@@ -3,6 +3,7 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import { useEffect, useState } from "react";
 import { settingsApi, type AppSettings, type ClipboardColors } from "./api";
 import { contrastText, cssColorHex, ensureContrast, mixColor, normalizeHex } from "./colors";
+import { BOOT_HYDRATION_RETRY_DELAYS, isRetryAborted, retryWithBackoff } from "./retry";
 
 const BASE_FONT_PX = 13;
 /** Windows that get the native Mica backdrop (src-tauri/src/panels.rs). */
@@ -98,15 +99,22 @@ export function useTheme() {
       }
       setVersion((previous) => previous + 1);
     };
+    const controller = new AbortController();
     const off = listen<AppSettings>("settings://changed", (e) => {
       receivedChange = true;
+      controller.abort();
       apply(e.payload);
     });
-    void off.catch(() => {}).then(() => settingsApi.getAll()).then((settings) => {
-      if (!receivedChange) apply(settings);
-    }).catch(() => {
+    void off.catch(() => {}).then(() =>
+      retryWithBackoff(() => settingsApi.getAll(), {
+        delays: BOOT_HYDRATION_RETRY_DELAYS,
+        signal: controller.signal,
+      }),
+    ).then((settings) => {
+      if (!disposed && !receivedChange) apply(settings);
+    }).catch((error) => {
       // The bundled CSS remains a usable fallback when settings cannot be read.
-      if (!disposed) setVersion((previous) => previous || 1);
+      if (!disposed && !receivedChange && !isRetryAborted(error)) setVersion((previous) => previous || 1);
     });
     const preference = window.matchMedia("(prefers-color-scheme: dark)");
     const changed = () => {
@@ -117,6 +125,7 @@ export function useTheme() {
     preference.addEventListener("change", changed);
     return () => {
       disposed = true;
+      controller.abort();
       preference.removeEventListener("change", changed);
       void off.then((f) => f()).catch(() => {});
     };

@@ -12,9 +12,9 @@ use windows::Win32::{
         Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
         WindowsAndMessaging::{
             GetForegroundWindow, GetWindowLongPtrW, GetWindowThreadProcessId, GWL_EXSTYLE,
-            IsWindow, SetWindowLongPtrW, SetWindowPos, STYLESTRUCT, SWP_FRAMECHANGED,
-            SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WM_NCDESTROY,
-            WM_STYLECHANGING, WS_EX_NOACTIVATE,
+            IsWindow, IsWindowVisible, SetWindowLongPtrW, SetWindowPos, ShowWindow, STYLESTRUCT,
+            SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+            SWP_NOZORDER, WM_NCDESTROY, WM_STYLECHANGING, WS_EX_NOACTIVATE,
         },
     },
 };
@@ -181,6 +181,38 @@ pub(crate) fn show(window: &WebviewWindow) -> AppResult<()> {
     guarded(window, || window.show().map_err(AppError::from))
 }
 
+/// Non-activating native fallback if `passive_show::show` (subclass or style guard) fails.
+/// Ensures a restored note is never stranded invisible while still avoiding focus theft.
+pub(crate) fn show_noactivate_fallback(window: &WebviewWindow) -> AppResult<()> {
+    let hwnd = window.hwnd()?;
+    show_hwnd_noactivate(hwnd)
+}
+
+fn show_hwnd_noactivate(hwnd: HWND) -> AppResult<()> {
+    if hwnd.0.is_null() || !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
+        return Err(AppError::Other("passive show fallback: invalid window handle".into()));
+    }
+    unsafe { let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE); }
+    if unsafe { IsWindowVisible(hwnd) }.as_bool() {
+        Ok(())
+    } else {
+        Err(AppError::Other("passive show fallback: window remained hidden".into()))
+    }
+}
+
+/// Checks live native HWND validity & visibility on Windows (catches stale Tao caches).
+pub(crate) fn is_visible(window: &WebviewWindow) -> bool {
+    window
+        .hwnd()
+        .is_ok_and(|hwnd| !hwnd.0.is_null() && unsafe { IsWindow(Some(hwnd)) }.as_bool() && unsafe { IsWindowVisible(hwnd) }.as_bool())
+}
+
+pub(crate) fn is_valid_hwnd(window: &WebviewWindow) -> bool {
+    window
+        .hwnd()
+        .is_ok_and(|hwnd| !hwnd.0.is_null() && unsafe { IsWindow(Some(hwnd)) }.as_bool())
+}
+
 /// Nonactivating SW_SHOW can still notify the target thread of activation. Only
 /// native foreground ownership represents a user-facing focus change, including
 /// when a Tauri notification is dispatched after the passive scope has ended.
@@ -222,5 +254,36 @@ mod tests {
             assert_eq!(restored_style(style | mask, false), style);
             assert_eq!(restored_style(style, true), style | mask);
         }
+    }
+
+    #[test]
+    fn show_noactivate_fallback_reveals_hidden_hwnd_without_activating_and_rejects_null() {
+        use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WS_EX_TOOLWINDOW, WS_POPUP};
+        use windows::core::w;
+
+        assert!(show_hwnd_noactivate(HWND(std::ptr::null_mut())).is_err());
+
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_TOOLWINDOW,
+                w!("STATIC"),
+                w!("PebbleNote passive fallback test"),
+                WS_POPUP, // initially hidden (no WS_VISIBLE)
+                -30000,
+                -30000,
+                120,
+                80,
+                None,
+                None,
+                None,
+                None,
+            )
+        }
+        .unwrap();
+        assert!(!unsafe { IsWindowVisible(hwnd) }.as_bool());
+        show_hwnd_noactivate(hwnd).unwrap();
+        assert!(unsafe { IsWindowVisible(hwnd) }.as_bool());
+        assert_ne!(unsafe { GetForegroundWindow() }, hwnd);
+        let _ = unsafe { DestroyWindow(hwnd) };
     }
 }

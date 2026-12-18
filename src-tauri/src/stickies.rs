@@ -22,15 +22,84 @@ const GEOMETRY_DEBOUNCE: Duration = Duration::from_millis(300);
 const RESTORE_STEP: Duration = Duration::from_millis(150);
 const RESTORE_CONCURRENCY: usize = 2;
 const RESTORE_READY_TIMEOUT: Duration = Duration::from_secs(5);
+/// Bounded exponential backoff for transient boot-time `open_window` / DB failures.
+const RESTORE_OPEN_BACKOFFS: &[Duration] = &[
+    Duration::from_millis(500),
+    Duration::from_millis(1500),
+    Duration::from_millis(3000),
+];
+/// Post-restore watchdog schedule (only runs if any `visible = 1` note stayed unshown).
+/// Aligned with `Note.tsx`'s ~8.35s `note_surface_ready` backoff + boot hydration:
+/// - +3s (~T=8s after 5s ready timeout): recovers missing/failed-passive-show notes without
+///   interrupting in-flight frontend retries;
+/// - +5s (~T=13s >= STUCK_RELOAD_AFTER 12s): reloads genuinely stuck loading pages;
+/// - +13s (~T=26s >= STUCK_RECREATE_GRACE 12s after reload): recreates still-wedged hidden notes.
+const WATCHDOG_CHECKS: &[Duration] = &[
+    Duration::from_secs(3),
+    Duration::from_secs(5),
+    Duration::from_secs(13),
+];
+const STUCK_RELOAD_AFTER: Duration = Duration::from_secs(12);
+const STUCK_RECREATE_GRACE: Duration = Duration::from_secs(12);
+const EXISTING_STUCK_RECREATE_AFTER: Duration = Duration::from_secs(2);
+const RECONCILE_DEBOUNCE: Duration = Duration::from_millis(500);
+const MAX_RECOVERIES_PER_SLOT: u8 = 2;
 /// Offset of a new note from the cursor / from the note it was spawned from.
 const SPAWN_OFFSET: i32 = 24;
 
 /// "Hide all" state (PRD F4-9): windows are hidden but each note keeps visible = 1.
 static ALL_HIDDEN: AtomicBool = AtomicBool::new(false);
+static RECONCILING: AtomicBool = AtomicBool::new(false);
+static RESTORE_SYNC: ReconcileCoordinator = ReconcileCoordinator::new();
 static SURFACE_GENERATION: AtomicU64 = AtomicU64::new(1);
 static SURFACE_Z: AtomicI64 = AtomicI64::new(0);
 static SURFACES: LazyLock<Mutex<HashMap<String, Arc<SurfaceSlot>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Serializes startup `restore_staggered` against asynchronous reconcile triggers
+/// (`WM_DISPLAYCHANGE`, `WTS_SESSION_UNLOCK`, `presentation_error`) so `RestoreQueue`'s
+/// bounded concurrency is never bypassed during initial boot restore.
+struct ReconcileCoordinator {
+    restoring: AtomicBool,
+    reconcile_pending: AtomicBool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReconcileAttempt {
+    RunNow,
+    DeferredUntilRestoreFinishes,
+}
+
+impl ReconcileCoordinator {
+    const fn new() -> Self {
+        Self {
+            restoring: AtomicBool::new(false),
+            reconcile_pending: AtomicBool::new(false),
+        }
+    }
+
+    fn begin_restore(&self) {
+        self.restoring.store(true, Ordering::SeqCst);
+    }
+
+    fn request_reconcile(&self) -> ReconcileAttempt {
+        if self.restoring.load(Ordering::SeqCst) {
+            self.reconcile_pending.store(true, Ordering::SeqCst);
+            // Close the race window if `end_restore` finished between load and store.
+            if !self.restoring.load(Ordering::SeqCst) && self.reconcile_pending.swap(false, Ordering::SeqCst) {
+                return ReconcileAttempt::RunNow;
+            }
+            return ReconcileAttempt::DeferredUntilRestoreFinishes;
+        }
+        ReconcileAttempt::RunNow
+    }
+
+    /// Ends initial restoration and returns `true` if a reconcile request was deferred.
+    fn end_restore(&self) -> bool {
+        self.restoring.store(false, Ordering::SeqCst);
+        self.reconcile_pending.swap(false, Ordering::SeqCst)
+    }
+}
 
 #[derive(Default)]
 struct Presentation {
@@ -41,6 +110,8 @@ struct Presentation {
     shown: bool,
     announced: bool,
     transparent: bool,
+    recovery_attempts: u8,
+    last_recovery: Option<Instant>,
 }
 
 impl Presentation {
@@ -57,7 +128,21 @@ impl Presentation {
 struct SurfaceSlot {
     generation: u64,
     z: AtomicI64,
+    created: Instant,
+    initial_url: Arc<Mutex<Option<String>>>,
     presentation: Mutex<Presentation>,
+}
+
+impl SurfaceSlot {
+    fn new(generation: u64, z: i64, presentation: Presentation) -> Arc<Self> {
+        Arc::new(Self {
+            generation,
+            z: AtomicI64::new(z),
+            created: Instant::now(),
+            initial_url: Arc::new(Mutex::new(None)),
+            presentation: Mutex::new(presentation),
+        })
+    }
 }
 
 fn order_anchor<T>(z: i64, topmost: bool, candidates: impl IntoIterator<Item = (T, i64, bool)>) -> Option<T> {
@@ -107,29 +192,44 @@ fn forget_surface(label: &str, slot: &Arc<SurfaceSlot>) {
 
 /// Runs only on the owning UI thread. The registry mutex is never held across native calls.
 fn reconcile_surface(window: &WebviewWindow, slot: &Arc<SurfaceSlot>, state: &mut Presentation) -> AppResult<()> {
-    if !state.may_show(ALL_HIDDEN.load(Ordering::Relaxed)) {
+    let all_hidden = ALL_HIDDEN.load(Ordering::Relaxed);
+    if !state.may_show(all_hidden) {
         if state.shown {
             window.hide()?;
             state.shown = false;
             crate::webview_memory::low(window);
+        } else if !state.desired_visible || all_hidden {
+            // Explicitly hidden before first presentation: allow Low memory immediately.
+            crate::webview_memory::low(window);
         }
         return Ok(());
     }
-    if !state.shown {
+    let actually_visible = state.shown && crate::passive_show::is_visible(window);
+    if !actually_visible {
         crate::webview_memory::normal(window);
         if state.focus_pending {
+            if window.is_minimized().unwrap_or(false) {
+                let _ = window.unminimize();
+            }
             window.show()?;
-        } else {
-            // Preserve Tao's visibility cache without the CBT veto that can leave
-            // Windows with no foreground window after deactivating the prior one.
-            crate::passive_show::show(window)?;
+        } else if let Err(error) = crate::passive_show::show(window) {
+            // Preserve Tao's visibility cache when possible, but never strand a restored
+            // note hidden if the passive-show subclass/style guard fails transiently.
+            log::warn!("passive show {} failed ({error}); falling back to SW_SHOWNOACTIVATE", window.label());
+            crate::passive_show::show_noactivate_fallback(window)?;
         }
         state.shown = true;
-        if !state.focus_pending {
-            restore_surface_order(window, slot)?;
+        if !state.focus_pending
+            && let Err(error) = restore_surface_order(window, slot)
+        {
+            // Z-order restoration is best-effort and must never fail or hide a shown note.
+            log::warn!("restore note order {}: {error}", window.label());
         }
     }
     if state.focus_pending {
+        if window.is_minimized().unwrap_or(false) {
+            let _ = window.unminimize();
+        }
         window.set_focus()?;
         state.focus_pending = false;
     } else {
@@ -163,6 +263,17 @@ fn queue_surface(
         };
         if let Err(error) = &result {
             log::warn!("note presentation {}: {error}", window.label());
+            if reply.is_none()
+                && current_surface(window.label(), &slot)
+                && !ALL_HIDDEN.load(Ordering::Relaxed)
+                && !crate::lifecycle::is_transitioning()
+                && !crate::session::is_shutting_down()
+            {
+                let wants_visible = slot.presentation.lock().unwrap_or_else(|e| e.into_inner()).desired_visible;
+                if wants_visible {
+                    schedule_reconcile(window.app_handle(), "presentation_error");
+                }
+            }
         }
         if let Some(reply) = reply {
             let _ = reply.try_send(result);
@@ -199,6 +310,25 @@ pub(crate) fn apply_webview_background(window: &WebviewWindow, color: Option<[u8
     rx.try_recv().map_err(|_| AppError::Other("note surface update was not acknowledged".into()))?
 }
 
+fn apply_ready_background(
+    state: &mut Presentation,
+    color: Option<[u8; 3]>,
+    result: AppResult<()>,
+    label: &str,
+) {
+    match result {
+        Ok(()) => {
+            state.transparent = color.is_none();
+        }
+        Err(error) => {
+            // A transient WebView2 background COM error during boot must never leave
+            // `state.ready = false` and strand the note invisible.
+            log::warn!("note surface background {label}: {error}; continuing with presentation");
+        }
+    }
+    state.ready = true;
+}
+
 /// The renderer calls this after note data and theme CSS have committed, including updates.
 #[tauri::command]
 pub async fn note_surface_ready(window: WebviewWindow, generation: String, color: Option<[u8; 3]>) -> AppResult<()> {
@@ -209,11 +339,9 @@ pub async fn note_surface_ready(window: WebviewWindow, generation: String, color
     let (tx, mut rx) = tauri::async_runtime::channel(1);
     queue_surface(&window, slot, move |window, state| {
         #[cfg(feature = "native-validation")]
-        let first_ready = !state.ready;
-        state.ready = false;
-        apply_webview_background(window, color)?;
-        state.transparent = color.is_none();
-        state.ready = true;
+        let first_ready = !state.ready && !state.announced;
+        let bg_result = apply_webview_background(window, color);
+        apply_ready_background(state, color, bg_result, window.label());
         #[cfg(feature = "native-validation")]
         if first_ready {
             crate::validation::record("note_surface_ready", serde_json::json!({
@@ -230,6 +358,7 @@ pub async fn note_surface_ready(window: WebviewWindow, generation: String, color
 enum Job {
     Geometry(i64),
     FlyoutPosition,
+    Reconcile,
 }
 type Task = Box<dyn FnOnce() + Send>;
 
@@ -290,56 +419,634 @@ fn db_err(e: impl std::fmt::Display) -> AppError {
     AppError::Other(e.to_string())
 }
 
+fn retry_backoff(attempt: usize) -> Option<Duration> {
+    RESTORE_OPEN_BACKOFFS.get(attempt).copied()
+}
+
+fn sleep_interruptible(duration: Duration, stop: impl Fn() -> bool) -> bool {
+    let deadline = Instant::now() + duration;
+    loop {
+        if stop() {
+            return false;
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return true;
+        }
+        std::thread::sleep(left.min(Duration::from_millis(50)));
+    }
+}
+
+fn restore_stopped() -> bool {
+    crate::lifecycle::is_transitioning() || crate::session::is_shutting_down()
+}
+
+enum LiveVisibility {
+    Visible(notes::WindowState),
+    NotVisible,
+    DbError,
+}
+
+fn live_visible_note(app: &AppHandle, id: i64) -> LiveVisibility {
+    match app.state::<AppState>().pool.get() {
+        Ok(conn) => match notes::visible_window(&conn, id) {
+            Ok(Some(note)) => LiveVisibility::Visible(note),
+            Ok(None) => LiveVisibility::NotVisible,
+            Err(error) => {
+                log::warn!("live visibility check note-{id}: {error}");
+                LiveVisibility::DbError
+            }
+        },
+        Err(error) => {
+            log::warn!("live visibility pool check note-{id}: {error}");
+            LiveVisibility::DbError
+        }
+    }
+}
+
+fn should_keep_opened_window(stopped: bool, still_visible_in_db: bool) -> bool {
+    !stopped && still_visible_in_db
+}
+
+fn cleanup_if_no_longer_visible(app: &AppHandle, window: &WebviewWindow, id: i64) -> bool {
+    let still_visible = matches!(live_visible_note(app, id), LiveVisibility::Visible(_));
+    if !should_keep_opened_window(restore_stopped(), still_visible) {
+        log::info!("cleaning up note-{id}: hidden/trashed or stopped during window creation");
+        let slot = SURFACES.lock().unwrap_or_else(|e| e.into_inner()).get(window.label()).cloned();
+        destroy_and_wait_gone(app, window, slot.as_ref());
+        return false;
+    }
+    true
+}
+
+fn load_visible_windows_with_retry(app: &AppHandle) -> AppResult<Vec<notes::WindowState>> {
+    let mut attempt = 0;
+    loop {
+        let result = (|| -> AppResult<Vec<notes::WindowState>> {
+            let conn = app.state::<AppState>().pool.get()?;
+            notes::visible_windows(&conn)
+        })();
+        match result {
+            Ok(notes) => return Ok(notes),
+            Err(error) => {
+                let Some(delay) = retry_backoff(attempt) else {
+                    return Err(error);
+                };
+                log::warn!("load visible notes failed (attempt {}): {error}; retrying in {}ms", attempt + 1, delay.as_millis());
+                if !sleep_interruptible(delay, restore_stopped) {
+                    return Ok(Vec::new());
+                }
+                attempt += 1;
+            }
+        }
+    }
+}
+
+enum OpenAttempt {
+    Opened(Box<WebviewWindow>),
+    SkippedNotVisible,
+    Stopped,
+    Failed(AppError),
+}
+
+fn open_window_with_retry(app: &AppHandle, initial_note: &notes::WindowState) -> OpenAttempt {
+    let mut attempt = 0;
+    let mut current = *initial_note;
+    loop {
+        match open_window(app, &current, false) {
+            Ok(window) => return OpenAttempt::Opened(Box::new(window)),
+            Err(error) => {
+                let Some(delay) = retry_backoff(attempt) else {
+                    return OpenAttempt::Failed(error);
+                };
+                log::warn!(
+                    "restore note {} failed (attempt {}/{}): {error}; retrying in {}ms",
+                    current.id,
+                    attempt + 1,
+                    RESTORE_OPEN_BACKOFFS.len() + 1,
+                    delay.as_millis()
+                );
+                if !sleep_interruptible(delay, restore_stopped) {
+                    return OpenAttempt::Stopped;
+                }
+                let next_state = {
+                    let _storage = crate::storage::lock();
+                    if restore_stopped() {
+                        return OpenAttempt::Stopped;
+                    }
+                    live_visible_note(app, current.id)
+                };
+                match next_state {
+                    LiveVisibility::Visible(fresh) => current = fresh,
+                    LiveVisibility::NotVisible => return OpenAttempt::SkippedNotVisible,
+                    LiveVisibility::DbError => {}
+                }
+                attempt += 1;
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReconcileAction {
+    None,
+    OpenMissing,
+    RePrepare,
+    PresentPrepared,
+    ReloadStuck,
+    RecreateStuck,
+    ReclampOnly,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SurfaceSnapshot {
+    window_exists: bool,
+    hwnd_valid: bool,
+    native_visible: bool,
+    desired_visible: bool,
+    prepared: bool,
+    ready: bool,
+    shown: bool,
+    announced: bool,
+    age: Duration,
+    recovery_attempts: u8,
+    since_last_recovery: Option<Duration>,
+}
+
+fn decide_reconcile_action(s: SurfaceSnapshot, all_hidden: bool, missing_slot: bool) -> ReconcileAction {
+    if all_hidden {
+        return ReconcileAction::None;
+    }
+    if !s.window_exists {
+        return ReconcileAction::OpenMissing;
+    }
+    if !s.hwnd_valid || missing_slot {
+        return ReconcileAction::RecreateStuck;
+    }
+    // Never revive or manipulate a window whose close/hide path already cleared `desired_visible`.
+    if !s.desired_visible {
+        return ReconcileAction::None;
+    }
+    if s.shown && s.native_visible {
+        return ReconcileAction::ReclampOnly;
+    }
+    if s.prepared && s.ready {
+        return ReconcileAction::PresentPrepared;
+    }
+    if !s.prepared && s.age >= STUCK_RELOAD_AFTER {
+        return ReconcileAction::RePrepare;
+    }
+    if !s.ready {
+        if s.recovery_attempts >= 1
+            && s.recovery_attempts < MAX_RECOVERIES_PER_SLOT
+            && !s.announced
+            && s.since_last_recovery.is_some_and(|elapsed| elapsed >= STUCK_RECREATE_GRACE)
+        {
+            return ReconcileAction::RecreateStuck;
+        }
+        if s.recovery_attempts == 0 && s.age >= STUCK_RELOAD_AFTER {
+            return ReconcileAction::ReloadStuck;
+        }
+    }
+    ReconcileAction::None
+}
+
+fn should_recreate_existing_on_open(
+    hwnd_valid: bool,
+    slot_present: bool,
+    focus: bool,
+    ready: bool,
+    announced: bool,
+    age: Duration,
+) -> bool {
+    if !hwnd_valid || !slot_present {
+        return true;
+    }
+    focus && !ready && !announced && age >= EXISTING_STUCK_RECREATE_AFTER
+}
+
+fn destroy_and_wait_gone(app: &AppHandle, window: &WebviewWindow, slot: Option<&Arc<SurfaceSlot>>) {
+    let label = window.label().to_owned();
+    if let Some(slot) = slot {
+        forget_surface(&label, slot);
+    } else {
+        SURFACES.lock().unwrap_or_else(|e| e.into_inner()).remove(&label);
+    }
+    let _ = window.destroy();
+    let deadline = Instant::now() + Duration::from_millis(500);
+    while app.get_webview_window(&label).is_some() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn has_unshown_visible_notes(app: &AppHandle) -> bool {
+    if ALL_HIDDEN.load(Ordering::Relaxed) || restore_stopped() {
+        return false;
+    }
+    let notes = match app.state::<AppState>().pool.get().map(|c| notes::visible_windows(&c)) {
+        Ok(Ok(notes)) => notes,
+        _ => return false,
+    };
+    for note in notes {
+        let key = label(note.id);
+        let Some(window) = app.get_webview_window(&key) else {
+            return true;
+        };
+        let slot = SURFACES.lock().unwrap_or_else(|e| e.into_inner()).get(&key).cloned();
+        let Some(slot) = slot else {
+            return true;
+        };
+        let state = slot.presentation.lock().unwrap_or_else(|e| e.into_inner());
+        if state.desired_visible && (!state.shown || !crate::passive_show::is_visible(&window)) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Schedules a debounced reconciliation pass (e.g. after `WM_DISPLAYCHANGE`,
+/// `WTS_SESSION_UNLOCK`, or a background `queue_surface` presentation error).
+pub(crate) fn schedule_reconcile(app: &AppHandle, reason: &'static str) {
+    let app = app.clone();
+    schedule(Job::Reconcile, RECONCILE_DEBOUNCE, move || {
+        if RESTORE_SYNC.request_reconcile() == ReconcileAttempt::DeferredUntilRestoreFinishes {
+            log::info!("reconcile ({reason}) deferred until initial note restoration completes");
+            return;
+        }
+        tauri::async_runtime::spawn_blocking(move || {
+            reconcile_open_notes(&app, reason);
+        });
+    });
+}
+
+fn reconcile_open_notes(app: &AppHandle, reason: &str) {
+    if ALL_HIDDEN.load(Ordering::Relaxed) || restore_stopped() {
+        return;
+    }
+    if RESTORE_SYNC.request_reconcile() == ReconcileAttempt::DeferredUntilRestoreFinishes {
+        log::info!("reconcile ({reason}) deferred until initial note restoration completes");
+        return;
+    }
+    if RECONCILING.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_err() {
+        return;
+    }
+    struct Guard;
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            RECONCILING.store(false, Ordering::SeqCst);
+        }
+    }
+    let _guard = Guard;
+
+    let note_ids: Vec<i64> = match app.state::<AppState>().pool.get() {
+        Ok(conn) => match notes::visible_windows(&conn) {
+            Ok(notes) => notes.into_iter().rev().map(|n| n.id).collect(),
+            Err(error) => {
+                log::warn!("reconcile notes ({reason}) query: {error}");
+                return;
+            }
+        },
+        Err(error) => {
+            log::warn!("reconcile notes ({reason}) pool: {error}");
+            return;
+        }
+    };
+
+    for id in note_ids {
+        // Re-verify live DB visibility & lifecycle state under a brief storage lock before
+        // acting on each note so a concurrently hidden/trashed note can never be resurrected.
+        let live_note = {
+            let _storage = crate::storage::lock();
+            if ALL_HIDDEN.load(Ordering::Relaxed) || restore_stopped() {
+                return;
+            }
+            match live_visible_note(app, id) {
+                LiveVisibility::Visible(note) => note,
+                LiveVisibility::NotVisible | LiveVisibility::DbError => continue,
+            }
+        };
+        let key = label(live_note.id);
+        let existing = app.get_webview_window(&key);
+        let slot = SURFACES.lock().unwrap_or_else(|e| e.into_inner()).get(&key).cloned();
+        let (snapshot, missing_slot) = match (&existing, &slot) {
+            (None, _) => (
+                SurfaceSnapshot {
+                    window_exists: false,
+                    hwnd_valid: false,
+                    native_visible: false,
+                    desired_visible: true,
+                    prepared: false,
+                    ready: false,
+                    shown: false,
+                    announced: false,
+                    age: Duration::ZERO,
+                    recovery_attempts: 0,
+                    since_last_recovery: None,
+                },
+                false,
+            ),
+            (Some(w), None) => (
+                SurfaceSnapshot {
+                    window_exists: true,
+                    hwnd_valid: crate::passive_show::is_valid_hwnd(w),
+                    native_visible: crate::passive_show::is_visible(w),
+                    desired_visible: true,
+                    prepared: false,
+                    ready: false,
+                    shown: false,
+                    announced: false,
+                    age: STUCK_RELOAD_AFTER,
+                    recovery_attempts: 0,
+                    since_last_recovery: None,
+                },
+                true,
+            ),
+            (Some(w), Some(slot)) => {
+                let state = slot.presentation.lock().unwrap_or_else(|e| e.into_inner());
+                (
+                    SurfaceSnapshot {
+                        window_exists: true,
+                        hwnd_valid: crate::passive_show::is_valid_hwnd(w),
+                        native_visible: crate::passive_show::is_visible(w),
+                        desired_visible: state.desired_visible,
+                        prepared: state.prepared,
+                        ready: state.ready,
+                        shown: state.shown,
+                        announced: state.announced,
+                        age: slot.created.elapsed(),
+                        recovery_attempts: state.recovery_attempts,
+                        since_last_recovery: state.last_recovery.map(|at| at.elapsed()),
+                    },
+                    false,
+                )
+            }
+        };
+
+        let action = decide_reconcile_action(snapshot, ALL_HIDDEN.load(Ordering::Relaxed), missing_slot);
+        match action {
+            ReconcileAction::None => {}
+            ReconcileAction::ReclampOnly => {
+                if let Some(w) = existing {
+                    reclamp_window_if_offscreen(app, &w, &live_note);
+                }
+            }
+            ReconcileAction::OpenMissing => {
+                log::warn!("reconcile ({reason}): opening missing note {key}");
+                match open_window(app, &live_note, false) {
+                    Ok(window) => {
+                        let _ = cleanup_if_no_longer_visible(app, &window, live_note.id);
+                    }
+                    Err(error) => log::warn!("reconcile ({reason}) open {key}: {error}"),
+                }
+            }
+            ReconcileAction::RePrepare => {
+                if let (Some(w), Some(slot)) = (existing, slot) {
+                    log::warn!("reconcile ({reason}): re-preparing unready surface {key}");
+                    let pinned = live_note.desk;
+                    let _ = queue_surface(&w, slot, move |window, state| {
+                        // Never override a concurrent hide/close (`desired_visible = false`).
+                        if !state.desired_visible || ALL_HIDDEN.load(Ordering::Relaxed) {
+                            return Ok(());
+                        }
+                        crate::session::install_close_guard(window);
+                        if let Err(error) = crate::note_snap::install(window) {
+                            log::warn!("note snapping: {error}");
+                        }
+                        if pinned && let Err(error) = crate::desk::pin(window) {
+                            log::warn!("desktop pin: {error}");
+                        }
+                        state.prepared = true;
+                        Ok(())
+                    }, None);
+                }
+            }
+            ReconcileAction::PresentPrepared => {
+                if let (Some(w), Some(slot)) = (existing, slot) {
+                    log::warn!("reconcile ({reason}): re-presenting hidden ready surface {key}");
+                    reclamp_window_if_offscreen(app, &w, &live_note);
+                    let _ = queue_surface(&w, slot, move |_, state| {
+                        // Never resurrect a window that was hidden while this closure queued.
+                        if !state.desired_visible || ALL_HIDDEN.load(Ordering::Relaxed) {
+                            return Ok(());
+                        }
+                        state.shown = false;
+                        Ok(())
+                    }, None);
+                }
+            }
+            ReconcileAction::ReloadStuck => {
+                if let (Some(w), Some(slot)) = (existing, slot) {
+                    log::warn!("reconcile ({reason}): reloading stuck loading note {key}");
+                    {
+                        let mut state = slot.presentation.lock().unwrap_or_else(|e| e.into_inner());
+                        if !state.desired_visible {
+                            continue;
+                        }
+                        state.recovery_attempts += 1;
+                        state.last_recovery = Some(Instant::now());
+                    }
+                    let url = slot.initial_url.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                    crate::webview_memory::normal(&w);
+                    crate::webview_memory::recover_window(&w, url);
+                }
+            }
+            ReconcileAction::RecreateStuck => {
+                if let Some(w) = existing {
+                    log::warn!("reconcile ({reason}): recreating wedged hidden note {key}");
+                    if let Some(ref slot) = slot {
+                        let mut state = slot.presentation.lock().unwrap_or_else(|e| e.into_inner());
+                        if !state.desired_visible {
+                            continue;
+                        }
+                        state.recovery_attempts += 1;
+                        state.last_recovery = Some(Instant::now());
+                    }
+                    destroy_and_wait_gone(app, &w, slot.as_ref());
+                    let fresh = {
+                        let _storage = crate::storage::lock();
+                        if ALL_HIDDEN.load(Ordering::Relaxed) || restore_stopped() {
+                            return;
+                        }
+                        live_visible_note(app, live_note.id)
+                    };
+                    if let LiveVisibility::Visible(fresh) = fresh {
+                        match open_window(app, &fresh, false) {
+                            Ok(window) => {
+                                let _ = cleanup_if_no_longer_visible(app, &window, fresh.id);
+                            }
+                            Err(error) => log::warn!("reconcile ({reason}) recreate {key}: {error}"),
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+struct RestoreScopeGuard {
+    active: bool,
+}
+
+impl RestoreScopeGuard {
+    fn new() -> Self {
+        Self { active: true }
+    }
+
+    fn finish(mut self) -> bool {
+        self.active = false;
+        RESTORE_SYNC.end_restore()
+    }
+}
+
+impl Drop for RestoreScopeGuard {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = RESTORE_SYNC.end_restore();
+        }
+    }
+}
+
 /// Startup creates saved windows serially on a worker, topmost first, with at most
 /// two surfaces waiting for readiness. Setup never waits for a note (PRD-0.2 B-08).
 /// A readiness timeout returns to `RESTORE_STEP` pacing so remaining notes can open;
 /// `restore_surface_order` keeps the saved stack in either policy.
 pub fn restore_staggered(app: &AppHandle) -> AppResult<()> {
-    let notes = notes::visible_windows(&*app.state::<AppState>().pool.get()?)?;
-    if let Some(z) = notes.iter().map(|note| note.z).max() {
+    let initial_notes = match app.state::<AppState>().pool.get() {
+        Ok(conn) => match notes::visible_windows(&conn) {
+            Ok(notes) => Some(notes),
+            Err(error) => {
+                log::warn!("initial visible notes query failed: {error}; retrying on restore worker");
+                None
+            }
+        },
+        Err(error) => {
+            log::warn!("initial visible notes pool failed: {error}; retrying on restore worker");
+            None
+        }
+    };
+    if let Some(notes) = &initial_notes
+        && let Some(z) = notes.iter().map(|note| note.z).max()
+    {
         SURFACE_Z.fetch_max(z, Ordering::Relaxed);
     }
+    RESTORE_SYNC.begin_restore();
     let app = app.clone();
-    std::thread::Builder::new().name("note-restore".into()).spawn(move || {
+    if let Err(error) = std::thread::Builder::new().name("note-restore".into()).spawn(move || {
+        let restore_guard = RestoreScopeGuard::new();
+        let notes = match initial_notes {
+            Some(notes) => notes,
+            None => match load_visible_windows_with_retry(&app) {
+                Ok(notes) => {
+                    if let Some(z) = notes.iter().map(|note| note.z).max() {
+                        SURFACE_Z.fetch_max(z, Ordering::Relaxed);
+                    }
+                    notes
+                }
+                Err(error) => {
+                    log::warn!("restore notes query exhausted retries: {error}");
+                    return;
+                }
+            },
+        };
         let mut restore_queue = RestoreQueue::new();
         for note in notes.iter().rev() {
             if !restore_queue.before_open() { return; }
-            #[cfg(feature = "native-validation")]
-            let create_started = Instant::now();
-            #[cfg(feature = "native-validation")]
-            crate::validation::record("restore_create_begin", serde_json::json!({
-                "label": label(note.id), "bounded": restore_queue.bounded, "inFlight": restore_queue.pending.len(),
-            }));
-            let opened = {
-                // Same guard as "show all"; exit and data transitions stop the rest.
+            // Check transition and live DB visibility briefly under storage::lock(),
+            // then RELEASE before WebviewWindowBuilder::build() so already-spawned notes'
+            // `note_draft_get` is never starved and concurrently hidden/trashed notes
+            // are never resurrected.
+            let live_note = {
                 let _storage = crate::storage::lock();
-                if crate::lifecycle::is_transitioning() {
+                if restore_stopped() {
                     #[cfg(feature = "native-validation")]
                     crate::validation::record("restore_cancelled", serde_json::json!({ "reason": "storage_transition_before_create", "label": label(note.id) }));
                     log::info!("note restore stopped by a storage transition");
                     return;
                 }
-                open_window(&app, note, false)
+                match live_visible_note(&app, note.id) {
+                    LiveVisibility::Visible(fresh) => Some(fresh),
+                    LiveVisibility::NotVisible => None,
+                    LiveVisibility::DbError => Some(*note),
+                }
+            };
+            let Some(live_note) = live_note else {
+                log::info!("skipping restore for note-{}: hidden or trashed before creation", note.id);
+                continue;
             };
             #[cfg(feature = "native-validation")]
-            crate::validation::record("restore_create_end", serde_json::json!({
-                "label": label(note.id), "elapsedMs": create_started.elapsed().as_millis() as u64,
-                "succeeded": opened.is_ok(), "error": opened.as_ref().err().map(ToString::to_string),
-                "generation": SURFACES.lock().unwrap_or_else(|e| e.into_inner()).get(&label(note.id)).map(|slot| slot.generation),
+            let create_started = Instant::now();
+            #[cfg(feature = "native-validation")]
+            crate::validation::record("restore_create_begin", serde_json::json!({
+                "label": label(live_note.id), "bounded": restore_queue.bounded, "inFlight": restore_queue.pending.len(),
             }));
-            match opened {
-                Ok(window) => {
+            let attempt = open_window_with_retry(&app, &live_note);
+            #[cfg(feature = "native-validation")]
+            if !matches!(attempt, OpenAttempt::SkippedNotVisible) {
+                let error_text = match &attempt {
+                    OpenAttempt::Failed(e) => Some(e.to_string()),
+                    OpenAttempt::Stopped => Some("note restore stopped during retry".to_string()),
+                    _ => None,
+                };
+                crate::validation::record("restore_create_end", serde_json::json!({
+                    "label": label(live_note.id), "elapsedMs": create_started.elapsed().as_millis() as u64,
+                    "succeeded": matches!(attempt, OpenAttempt::Opened(_)), "error": error_text,
+                    "generation": SURFACES.lock().unwrap_or_else(|e| e.into_inner()).get(&label(live_note.id)).map(|slot| slot.generation),
+                }));
+            }
+            match attempt {
+                OpenAttempt::Opened(window) => {
+                    if !cleanup_if_no_longer_visible(&app, &window, live_note.id) {
+                        if restore_stopped() {
+                            return;
+                        }
+                        continue;
+                    }
                     if restore_queue.track(window.label()) { continue; }
                     wait_until_ready(window.label(), RESTORE_STEP);
                 }
-                Err(e) => {
+                OpenAttempt::SkippedNotVisible => {
+                    log::info!("skipping restore retry for note-{}: hidden or trashed", live_note.id);
+                }
+                OpenAttempt::Stopped => return,
+                OpenAttempt::Failed(e) => {
                     restore_queue.failed = true;
-                    log::warn!("restore note {}: {e}", note.id);
+                    log::warn!("restore note {}: {e}", live_note.id);
+                    if restore_stopped() {
+                        return;
+                    }
                 }
             }
         }
         restore_queue.finish();
-    })?;
+
+        // Release RESTORING guard and run one reconcile pass if a display/unlock/presentation
+        // trigger arrived while initial restoration was in progress.
+        let deferred_reconcile = restore_guard.finish();
+        if deferred_reconcile && !ALL_HIDDEN.load(Ordering::Relaxed) && !restore_stopped() {
+            log::info!("running reconcile deferred during initial note restoration");
+            reconcile_open_notes(&app, "deferred_during_restore");
+        }
+
+        // Post-restore watchdog: immediate no-op when all visible notes are already shown.
+        // If any note failed to open, timed out, or failed passive presentation on cold boot,
+        // run bounded reconciliation passes so nothing remains stranded hidden.
+        if has_unshown_visible_notes(&app) {
+            log::warn!("post-restore watchdog active: some visible notes have not been presented yet");
+            for &delay in WATCHDOG_CHECKS {
+                if !sleep_interruptible(delay, || ALL_HIDDEN.load(Ordering::Relaxed) || restore_stopped()) {
+                    return;
+                }
+                reconcile_open_notes(&app, "post_restore_watchdog");
+                if !has_unshown_visible_notes(&app) {
+                    log::info!("post-restore watchdog resolved all visible notes");
+                    break;
+                }
+            }
+        }
+    }) {
+        let _ = RESTORE_SYNC.end_restore();
+        return Err(error.into());
+    }
     Ok(())
 }
 
@@ -541,25 +1248,111 @@ pub fn restore_all(app: &AppHandle) -> AppResult<()> {
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct MonitorBounds {
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+}
+
+fn is_position_reachable(x: i32, y: i32, monitors: &[MonitorBounds]) -> bool {
+    // The grab area (top-left of the title bar) must be reachable.
+    let (px, py) = (x + 40, y + 16);
+    monitors.iter().any(|m| {
+        px >= m.x && py >= m.y && px < m.x + m.width as i32 && py < m.y + m.height as i32
+    })
+}
+
+fn resolve_placed_position(
+    saved: Option<(i32, i32)>,
+    monitors: &[MonitorBounds],
+    primary_work_area: Option<MonitorBounds>,
+    note_id: i64,
+) -> Option<PhysicalPosition<i32>> {
+    if let Some((x, y)) = saved
+        && is_position_reachable(x, y, monitors)
+    {
+        return Some(PhysicalPosition::new(x, y));
+    }
+    let area = primary_work_area?;
+    let cascade = (note_id % 8) as i32 * SPAWN_OFFSET;
+    Some(PhysicalPosition::new(area.x + 80 + cascade, area.y + 80 + cascade))
+}
+
+fn resolve_reclamp_position(
+    current: (i32, i32),
+    saved: Option<(i32, i32)>,
+    monitors: &[MonitorBounds],
+    primary_work_area: Option<MonitorBounds>,
+    note_id: i64,
+) -> Option<PhysicalPosition<i32>> {
+    if is_position_reachable(current.0, current.1, monitors) {
+        return None;
+    }
+    resolve_placed_position(saved, monitors, primary_work_area, note_id)
+}
+
+fn monitor_topology(app: &AppHandle) -> Option<(Vec<MonitorBounds>, Option<MonitorBounds>)> {
+    let monitors = app.available_monitors().ok()?;
+    let bounds: Vec<MonitorBounds> = monitors
+        .iter()
+        .map(|m| {
+            let (p, s) = (m.position(), m.size());
+            MonitorBounds { x: p.x, y: p.y, width: s.width, height: s.height }
+        })
+        .collect();
+    let primary = app
+        .primary_monitor()
+        .ok()
+        .flatten()
+        .or_else(|| monitors.into_iter().next())
+        .map(|m| {
+            let area = m.work_area();
+            MonitorBounds {
+                x: area.position.x,
+                y: area.position.y,
+                width: area.size.width,
+                height: area.size.height,
+            }
+        });
+    Some((bounds, primary))
+}
+
 /// Picks the saved position if it is still on a connected monitor, otherwise a spot on the
 /// primary monitor's work area (PRD F4-8).
 pub(crate) fn placed_position(app: &AppHandle, note: &notes::WindowState) -> Option<PhysicalPosition<i32>> {
-    let monitors = app.available_monitors().ok()?;
-    if let (Some(x), Some(y)) = (note.x, note.y) {
-        // The grab area (top-left of the title bar) must be reachable.
-        let (px, py) = (x + 40, y + 16);
-        let on_screen = monitors.iter().any(|m| {
-            let (p, s) = (m.position(), m.size());
-            px >= p.x && py >= p.y && px < p.x + s.width as i32 && py < p.y + s.height as i32
-        });
-        if on_screen {
-            return Some(PhysicalPosition::new(x, y));
+    let (monitors, primary) = monitor_topology(app)?;
+    let saved = note.x.zip(note.y);
+    resolve_placed_position(saved, &monitors, primary, note.id)
+}
+
+fn reclamp_window_if_offscreen(app: &AppHandle, window: &WebviewWindow, note: &notes::WindowState) {
+    if window.is_minimized().unwrap_or(false) {
+        return;
+    }
+    let Ok(pos) = window.outer_position() else {
+        return;
+    };
+    let Some((monitors, primary)) = monitor_topology(app) else {
+        return;
+    };
+    if monitors.is_empty() {
+        return;
+    }
+    if let Some(target) = resolve_reclamp_position((pos.x, pos.y), note.x.zip(note.y), &monitors, primary, note.id) {
+        log::info!(
+            "re-clamping off-screen note {} from ({}, {}) to ({}, {})",
+            window.label(),
+            pos.x,
+            pos.y,
+            target.x,
+            target.y
+        );
+        if let Err(error) = window.set_position(target) {
+            log::warn!("re-clamp note {}: {error}", window.label());
         }
     }
-    let primary = app.primary_monitor().ok().flatten().or_else(|| monitors.into_iter().next())?;
-    let area = primary.work_area();
-    let cascade = (note.id % 8) as i32 * SPAWN_OFFSET;
-    Some(PhysicalPosition::new(area.position.x + 80 + cascade, area.position.y + 80 + cascade))
 }
 
 pub fn open(app: &AppHandle, note: &Note, focus: bool) -> AppResult<WebviewWindow> {
@@ -568,27 +1361,47 @@ pub fn open(app: &AppHandle, note: &Note, focus: bool) -> AppResult<WebviewWindo
 
 pub(crate) fn open_window(app: &AppHandle, note: &notes::WindowState, focus: bool) -> AppResult<WebviewWindow> {
     if let Some(w) = app.get_webview_window(&label(note.id)) {
-        let slot = SURFACES.lock().unwrap_or_else(|e| e.into_inner()).get(w.label()).cloned()
-            .ok_or_else(|| AppError::Other("note surface is not registered".into()))?;
-        let visible = !ALL_HIDDEN.load(Ordering::Relaxed);
-        queue_surface(&w, slot, move |window, state| {
-            // Tao also calls ShowWindow when updating shadow flags on visible windows.
-            crate::passive_show::guarded(window, || window.set_shadow(false).map_err(AppError::from))?;
-            state.request(visible, focus);
-            Ok(())
-        }, None)?;
-        return Ok(w);
+        let slot = SURFACES.lock().unwrap_or_else(|e| e.into_inner()).get(w.label()).cloned();
+        let hwnd_valid = crate::passive_show::is_valid_hwnd(&w);
+        let (ready, announced, age) = match &slot {
+            Some(slot) => {
+                let state = slot.presentation.lock().unwrap_or_else(|e| e.into_inner());
+                (state.ready, state.announced, slot.created.elapsed())
+            }
+            None => (false, false, Duration::MAX),
+        };
+        if should_recreate_existing_on_open(hwnd_valid, slot.is_some(), focus, ready, announced, age) {
+            log::warn!(
+                "recreating stuck/invalid note window {} on open (hwnd_valid={hwnd_valid}, ready={ready}, age_ms={})",
+                w.label(),
+                age.as_millis()
+            );
+            destroy_and_wait_gone(app, &w, slot.as_ref());
+        } else if let Some(slot) = slot {
+            reclamp_window_if_offscreen(app, &w, note);
+            let visible = !ALL_HIDDEN.load(Ordering::Relaxed);
+            queue_surface(&w, slot, move |window, state| {
+                // Tao also calls ShowWindow when updating shadow flags on visible windows.
+                if let Err(error) = crate::passive_show::guarded(window, || window.set_shadow(false).map_err(AppError::from)) {
+                    log::warn!("note shadow {}: {error}", window.label());
+                }
+                state.request(visible, focus);
+                Ok(())
+            }, None)?;
+            return Ok(w);
+        }
     }
 
     let pos = placed_position(app, note);
     let visible = !ALL_HIDDEN.load(Ordering::Relaxed);
     let generation = SURFACE_GENERATION.fetch_add(1, Ordering::Relaxed);
     SURFACE_Z.fetch_max(note.z, Ordering::Relaxed);
-    let slot = Arc::new(SurfaceSlot {
+    let slot = SurfaceSlot::new(
         generation,
-        z: AtomicI64::new(note.z),
-        presentation: Mutex::new(Presentation { desired_visible: visible, focus_pending: visible && focus, ..Default::default() }),
-    });
+        note.z,
+        Presentation { desired_visible: visible, focus_pending: visible && focus, ..Default::default() },
+    );
+    let initial_url = slot.initial_url.clone();
     {
         use std::collections::hash_map::Entry;
         let mut registry = SURFACES.lock().unwrap_or_else(|e| e.into_inner());
@@ -597,6 +1410,7 @@ pub(crate) fn open_window(app: &AppHandle, note: &notes::WindowState, focus: boo
             Entry::Occupied(_) => return Err(AppError::Other("note window is already being prepared".into())),
         }
     }
+    let captured_url = initial_url.clone();
     let mut builder = WebviewWindowBuilder::new(app, label(note.id), WebviewUrl::App("index.html".into()))
         .title(crate::i18n::t("title.note"))
         .inner_size(note.w as f64, note.h as f64)
@@ -617,6 +1431,17 @@ pub(crate) fn open_window(app: &AppHandle, note: &notes::WindowState, focus: boo
         // Tauri's native drop handler swallows file drops on Windows; the editor inserts
         // dropped images itself through HTML5 drag and drop (PRD-0.2 D-17).
         .disable_drag_drop_handler()
+        .on_page_load(move |_, payload| {
+            if payload.event() == tauri::webview::PageLoadEvent::Started {
+                let url = payload.url().as_str();
+                if !crate::webview_memory::is_blank_source(url) {
+                    let mut guard = captured_url.lock().unwrap_or_else(|e| e.into_inner());
+                    if guard.is_none() {
+                        *guard = Some(url.to_owned());
+                    }
+                }
+            }
+        })
         .initialization_script(format!("Object.defineProperty(window, '__PEBBLE_NOTE_GENERATION__', {{ value: '{generation}' }});"));
     if let Some(pos) = pos {
         let scale = app
@@ -631,10 +1456,16 @@ pub(crate) fn open_window(app: &AppHandle, note: &notes::WindowState, focus: boo
         Ok(window) => window,
         Err(error) => { forget_surface(&label(note.id), &slot); return Err(error.into()); }
     };
-    crate::webview_memory::watch_process_failure(&w);
+    crate::webview_memory::watch_process_failure_with_url(&w, Some(initial_url));
     attach_events(app, &w, note.id, slot.clone());
     crate::tray::apply_window_icon(app, &w);
-    crate::webview_memory::attach(&w, false);
+    if visible {
+        // Keep loading sticky notes at Normal memory target until presented;
+        // reconcile_surface transitions unfocused notes to Low via refresh() once shown.
+        crate::webview_memory::attach_deferred_low(&w);
+    } else {
+        crate::webview_memory::attach(&w, false);
+    }
     crate::items::watch_drops(&w, note.id);
     if let Some(pos) = pos
         && let Err(error) = w.set_position(pos) {
@@ -644,6 +1475,7 @@ pub(crate) fn open_window(app: &AppHandle, note: &notes::WindowState, focus: boo
         }
     let pinned = note.desk;
     queue_surface(&w, slot, move |window, state| {
+        crate::session::install_close_guard(window);
         // A failed optional snap hook must not strand a loaded note while hidden.
         if let Err(error) = crate::note_snap::install(window) { log::warn!("note snapping: {error}"); }
         // Pinned to the desktop: keep it behind other windows from its first appearance.
@@ -675,9 +1507,19 @@ fn attach_events(app: &AppHandle, w: &WebviewWindow, id: i64, slot: Arc<SurfaceS
             }
         }
         WindowEvent::CloseRequested { api, .. } => {
-            // Alt+F4 hides the note instead of deleting it, after its edits are saved.
             api.prevent_close();
-            request_close(&app, id);
+            match crate::session::classify_note_close(&window) {
+                crate::session::CloseDisposition::HideAndPersist => {
+                    // Interactive Alt+F4 / SC_CLOSE hides the note after its edits are saved.
+                    request_close(&app, id);
+                }
+                crate::session::CloseDisposition::IgnoreShutdown => {
+                    log::info!("ignoring close request for note-{id} during OS session shutdown");
+                }
+                crate::session::CloseDisposition::IgnoreExternal => {
+                    log::info!("ignoring external WM_CLOSE for note-{id}; preserving open state");
+                }
+            }
         }
         WindowEvent::Destroyed => {
             forget_surface(window.label(), &slot);
@@ -692,6 +1534,10 @@ fn attach_events(app: &AppHandle, w: &WebviewWindow, id: i64, slot: Arc<SurfaceS
 fn request_close(app: &AppHandle, id: i64) {
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
+        if crate::session::is_shutting_down() {
+            log::info!("note-{id} close cancelled because session shutdown began");
+            return;
+        }
         if let Err(e) = crate::lifecycle::hide(&app, id).await { log::warn!("note close cancelled: {e}"); }
     });
 }
@@ -703,6 +1549,23 @@ pub fn flush_geometry(app: &AppHandle) -> AppResult<()> {
         }
     }
     Ok(())
+}
+
+/// Fast best-effort geometry flush for OS session termination (`WM_ENDSESSION` / exit).
+/// Uses a short pool timeout and continues past individual window errors so the UI thread
+/// never stalls during shutdown.
+pub fn flush_geometry_best_effort(app: &AppHandle) {
+    let Ok(conn) = app.state::<AppState>().pool.get_timeout(Duration::from_millis(200)) else {
+        log::warn!("session exit stickies geometry flush: pool busy");
+        return;
+    };
+    for window in note_windows(app) {
+        if let Some(id) = window.label().strip_prefix(LABEL_PREFIX).and_then(|s| s.parse().ok())
+            && let Err(error) = save_geometry_with_conn(&conn, &window, id)
+        {
+            log::warn!("session exit stickies geometry flush note-{id}: {error}");
+        }
+    }
 }
 
 fn schedule_geometry_save(app: &AppHandle, window: &WebviewWindow, id: i64) {
@@ -718,12 +1581,20 @@ fn save_geometry(app: &AppHandle, window: &WebviewWindow, id: i64) -> AppResult<
     if window.is_minimized().unwrap_or(false) || !window.is_visible().unwrap_or(false) {
         return Ok(());
     }
+    let conn = app.state::<AppState>().pool.get()?;
+    save_geometry_with_conn(&conn, window, id)
+}
+
+fn save_geometry_with_conn(conn: &r2d2_sqlite::rusqlite::Connection, window: &WebviewWindow, id: i64) -> AppResult<()> {
+    if window.is_minimized().unwrap_or(false) || !window.is_visible().unwrap_or(false) {
+        return Ok(());
+    }
     let pos = window.outer_position()?;
     let scale = window.scale_factor()?;
     let size = window.inner_size()?.to_logical::<f64>(scale);
     let monitor = window.current_monitor()?.and_then(|m| m.name().cloned());
     let g = Geometry { x: pos.x, y: pos.y, w: size.width.round() as u32, h: size.height.round() as u32 };
-    notes::update_geometry(&*app.state::<AppState>().pool.get()?, id, g, monitor.as_deref())
+    notes::update_geometry(conn, id, g, monitor.as_deref())
 }
 
 /// Position for a new note: next to `near` if given, otherwise at the mouse cursor (or adjacent to
@@ -851,6 +1722,10 @@ pub(crate) fn close_window(app: &AppHandle, id: i64) -> AppResult<()> {
 
 /// Hides one note (✕ button / Alt+F4). The window is destroyed to free memory (PRD R5).
 pub fn hide(app: &AppHandle, id: i64) -> AppResult<()> {
+    if crate::session::is_shutting_down() {
+        log::info!("skipping visible=0 persist for note-{id} during OS session shutdown");
+        return Ok(());
+    }
     notes::set_visible(&*app.state::<AppState>().pool.get()?, id, false)?;
     close_window(app, id)?;
     let _ = app.emit("note://changed", serde_json::json!({ "id": id }));
@@ -1269,9 +2144,7 @@ mod appearance_tests {
     #[test]
     fn destroyed_window_callbacks_cannot_target_replacement_with_same_label() {
         let label = "test-surface-replacement";
-        let make = |generation| Arc::new(SurfaceSlot {
-            generation, z: AtomicI64::new(0), presentation: Mutex::new(Presentation::default()),
-        });
+        let make = |generation| SurfaceSlot::new(generation, 0, Presentation::default());
         let old = make(1);
         let replacement = make(2);
         SURFACES.lock().unwrap().insert(label.into(), old.clone());
@@ -1287,9 +2160,7 @@ mod appearance_tests {
     #[test]
     fn staggered_restore_waits_only_for_the_ready_surface() {
         let label = "test-surface-restore-step";
-        let slot = Arc::new(SurfaceSlot {
-            generation: 1, z: AtomicI64::new(0), presentation: Mutex::new(Presentation::default()),
-        });
+        let slot = SurfaceSlot::new(1, 0, Presentation::default());
         SURFACES.lock().unwrap().insert(label.into(), slot.clone());
         let started = Instant::now();
         assert!(!wait_until_ready(label, Duration::from_millis(60)), "an unready surface times out");
@@ -1303,9 +2174,7 @@ mod appearance_tests {
     }
 
     fn restore_pending(label: &str, generation: u64, created: Instant) -> (PendingRestore, Arc<SurfaceSlot>) {
-        let slot = Arc::new(SurfaceSlot {
-            generation, z: AtomicI64::new(0), presentation: Mutex::new(Presentation::default()),
-        });
+        let slot = SurfaceSlot::new(generation, 0, Presentation::default());
         SURFACES.lock().unwrap().insert(label.into(), slot.clone());
         (PendingRestore { label: label.into(), generation, created }, slot)
     }
@@ -1396,9 +2265,7 @@ mod appearance_tests {
     #[test]
     fn flush_skips_only_windows_that_never_became_ready() {
         let label = "test-surface-flush";
-        let slot = Arc::new(SurfaceSlot {
-            generation: 1, z: AtomicI64::new(0), presentation: Mutex::new(Presentation::default()),
-        });
+        let slot = SurfaceSlot::new(1, 0, Presentation::default());
         SURFACES.lock().unwrap().insert(label.into(), slot.clone());
         assert!(!answers_flush(label), "a loading window has no flush listener and no edits");
         slot.presentation.lock().unwrap().ready = true;
@@ -1511,5 +2378,201 @@ mod appearance_tests {
         assert!(decode_clipboard_candidates(Vec::new(), false).is_err());
         let too_large = decode_clipboard_candidates(Vec::new(), true).err().unwrap().to_string();
         assert_eq!(too_large, crate::i18n::t("err.imageTooLarge"));
+    }
+
+    #[test]
+    fn retry_backoff_is_bounded_and_interruptible() {
+        assert_eq!(retry_backoff(0), Some(Duration::from_millis(500)));
+        assert_eq!(retry_backoff(1), Some(Duration::from_millis(1500)));
+        assert_eq!(retry_backoff(2), Some(Duration::from_millis(3000)));
+        assert_eq!(retry_backoff(3), None);
+
+        let started = Instant::now();
+        assert!(!sleep_interruptible(Duration::from_secs(5), || true));
+        assert!(started.elapsed() < Duration::from_millis(200));
+    }
+
+    #[test]
+    fn transient_background_error_in_note_surface_ready_still_allows_presentation() {
+        let mut state = Presentation { prepared: true, desired_visible: true, transparent: true, ..Default::default() };
+        apply_ready_background(&mut state, Some([255, 255, 255]), Err(AppError::Other("COM busy".into())), "note-1");
+        assert!(state.ready, "transient background error must not strand the note hidden");
+        assert!(state.may_show(false));
+        assert!(state.transparent, "previous transparency state is preserved on failure");
+
+        apply_ready_background(&mut state, Some([255, 255, 255]), Ok(()), "note-1");
+        assert!(state.ready && !state.transparent);
+    }
+
+    #[test]
+    fn reconcile_watchdog_recovers_missing_hidden_prepared_and_stuck_loading_notes() {
+        let base = SurfaceSnapshot {
+            window_exists: true,
+            hwnd_valid: true,
+            native_visible: false,
+            desired_visible: true,
+            prepared: true,
+            ready: false,
+            shown: false,
+            announced: false,
+            age: Duration::from_secs(1),
+            recovery_attempts: 0,
+            since_last_recovery: None,
+        };
+        assert_eq!(decide_reconcile_action(base, true, false), ReconcileAction::None, "hide-all suppresses recovery");
+        assert_eq!(
+            decide_reconcile_action(SurfaceSnapshot { desired_visible: false, ready: true, ..base }, false, false),
+            ReconcileAction::None,
+            "a window being closed/hidden (`desired_visible=false`) must never be resurrected"
+        );
+        assert_eq!(
+            decide_reconcile_action(SurfaceSnapshot { window_exists: false, ..base }, false, false),
+            ReconcileAction::OpenMissing
+        );
+        assert_eq!(
+            decide_reconcile_action(SurfaceSnapshot { hwnd_valid: false, ..base }, false, false),
+            ReconcileAction::RecreateStuck
+        );
+        assert_eq!(decide_reconcile_action(base, false, true), ReconcileAction::RecreateStuck);
+        assert_eq!(
+            decide_reconcile_action(SurfaceSnapshot { ready: true, shown: true, native_visible: true, ..base }, false, false),
+            ReconcileAction::ReclampOnly
+        );
+        assert_eq!(
+            decide_reconcile_action(SurfaceSnapshot { ready: true, shown: false, native_visible: false, ..base }, false, false),
+            ReconcileAction::PresentPrepared
+        );
+        assert_eq!(
+            decide_reconcile_action(SurfaceSnapshot { ready: true, shown: true, native_visible: false, ..base }, false, false),
+            ReconcileAction::PresentPrepared
+        );
+        assert_eq!(
+            decide_reconcile_action(SurfaceSnapshot { prepared: false, age: STUCK_RELOAD_AFTER, ..base }, false, false),
+            ReconcileAction::RePrepare
+        );
+        // Must not interrupt frontend's 8.35s note_surface_ready backoff (< 12s).
+        assert_eq!(
+            decide_reconcile_action(SurfaceSnapshot { age: Duration::from_secs(11), ..base }, false, false),
+            ReconcileAction::None,
+            "loading note inside frontend 8.35s backoff window must not be reloaded early"
+        );
+        assert!(STUCK_RELOAD_AFTER >= Duration::from_secs(12));
+        assert_eq!(
+            decide_reconcile_action(SurfaceSnapshot { age: STUCK_RELOAD_AFTER, ..base }, false, false),
+            ReconcileAction::ReloadStuck
+        );
+        // After a reload, RecreateStuck must wait the full STUCK_RECREATE_GRACE from `last_recovery`.
+        assert_eq!(
+            decide_reconcile_action(
+                SurfaceSnapshot {
+                    age: Duration::from_secs(20),
+                    recovery_attempts: 1,
+                    since_last_recovery: Some(Duration::from_secs(2)),
+                    ..base
+                },
+                false,
+                false
+            ),
+            ReconcileAction::None,
+            "recently reloaded window must get full grace period before recreation"
+        );
+        assert_eq!(
+            decide_reconcile_action(
+                SurfaceSnapshot {
+                    age: Duration::from_secs(24),
+                    recovery_attempts: 1,
+                    since_last_recovery: Some(STUCK_RECREATE_GRACE),
+                    ..base
+                },
+                false,
+                false
+            ),
+            ReconcileAction::RecreateStuck
+        );
+        assert_eq!(
+            decide_reconcile_action(
+                SurfaceSnapshot {
+                    age: Duration::from_secs(40),
+                    recovery_attempts: MAX_RECOVERIES_PER_SLOT,
+                    since_last_recovery: Some(STUCK_RECREATE_GRACE),
+                    ..base
+                },
+                false,
+                false
+            ),
+            ReconcileAction::None,
+            "bounded recovery prevents infinite recreate loops"
+        );
+    }
+
+    #[test]
+    fn restore_coordinator_defers_reconcile_while_restoring_and_drains_once_on_finish() {
+        let coord = ReconcileCoordinator::new();
+        assert_eq!(coord.request_reconcile(), ReconcileAttempt::RunNow);
+
+        coord.begin_restore();
+        assert_eq!(coord.request_reconcile(), ReconcileAttempt::DeferredUntilRestoreFinishes);
+        assert_eq!(coord.request_reconcile(), ReconcileAttempt::DeferredUntilRestoreFinishes);
+        assert!(coord.end_restore(), "deferred reconcile triggers once after restore_queue.finish()");
+        assert!(!coord.end_restore(), "pending flag was already consumed");
+        assert_eq!(coord.request_reconcile(), ReconcileAttempt::RunNow);
+
+        // Clean restore with no concurrent reconcile triggers returns false on finish.
+        coord.begin_restore();
+        assert!(!coord.end_restore());
+    }
+
+    #[test]
+    fn live_db_check_prevents_resurrection_of_hidden_or_trashed_notes() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        migrations::run(&mut conn).unwrap();
+        let kept = notes::create(&conn, &NewNote { at: 1, ..Default::default() }).unwrap();
+        let hidden = notes::create(&conn, &NewNote { at: 2, ..Default::default() }).unwrap();
+        let trashed = notes::create(&conn, &NewNote { at: 3, ..Default::default() }).unwrap();
+
+        notes::set_visible(&conn, hidden.id, false).unwrap();
+        notes::trash(&conn, trashed.id, 10).unwrap();
+
+        assert!(notes::visible_window(&conn, kept.id).unwrap().is_some());
+        assert!(notes::visible_window(&conn, hidden.id).unwrap().is_none());
+        assert!(notes::visible_window(&conn, trashed.id).unwrap().is_none());
+
+        assert!(should_keep_opened_window(false, true));
+        assert!(!should_keep_opened_window(false, false), "window hidden/trashed mid-open must be destroyed");
+        assert!(!should_keep_opened_window(true, true), "window opened during shutdown/transition must be destroyed");
+    }
+
+    #[test]
+    fn existing_window_open_recreates_invalid_or_stuck_unready_windows_only() {
+        assert!(should_recreate_existing_on_open(false, true, false, true, true, Duration::ZERO));
+        assert!(should_recreate_existing_on_open(true, false, false, true, true, Duration::ZERO));
+        // Focused open from Library on a note stuck unready from boot recreates it immediately.
+        assert!(should_recreate_existing_on_open(true, true, true, false, false, EXISTING_STUCK_RECREATE_AFTER));
+        // Brand-new loading note (<2s) or passive restore keeps waiting instead of thrashing.
+        assert!(!should_recreate_existing_on_open(true, true, true, false, false, Duration::from_millis(500)));
+        assert!(!should_recreate_existing_on_open(true, true, false, false, false, Duration::from_secs(10)));
+        // Ready or previously shown notes are never destroyed on Library open.
+        assert!(!should_recreate_existing_on_open(true, true, true, true, true, Duration::from_secs(60)));
+        assert!(!should_recreate_existing_on_open(true, true, true, false, true, Duration::from_secs(60)));
+    }
+
+    #[test]
+    fn offscreen_reclamp_moves_unreachable_windows_back_to_primary_work_area() {
+        let primary = MonitorBounds { x: 0, y: 0, width: 1920, height: 1080 };
+        let work_area = MonitorBounds { x: 0, y: 0, width: 1920, height: 1040 };
+        let monitors = [primary];
+
+        // On-screen window stays put.
+        assert_eq!(resolve_reclamp_position((200, 150), Some((200, 150)), &monitors, Some(work_area), 3), None);
+        // Window left on a disconnected secondary monitor is re-clamped onto primary work area.
+        assert_eq!(
+            resolve_reclamp_position((2500, 100), Some((2500, 100)), &monitors, Some(work_area), 3),
+            Some(PhysicalPosition::new(80 + 3 * SPAWN_OFFSET, 80 + 3 * SPAWN_OFFSET))
+        );
+        // Window pushed off-screen during early boot while saved pos IS reachable returns to saved pos.
+        assert_eq!(
+            resolve_reclamp_position((-5000, -5000), Some((300, 220)), &monitors, Some(work_area), 3),
+            Some(PhysicalPosition::new(300, 220))
+        );
     }
 }

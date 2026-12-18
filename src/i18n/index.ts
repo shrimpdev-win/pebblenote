@@ -1,6 +1,7 @@
 import { listen } from "@tauri-apps/api/event";
 import { useEffect, useState } from "react";
 import { settingsApi, type AppSettings } from "../lib/api";
+import { BOOT_HYDRATION_RETRY_DELAYS, retryWithBackoff } from "../lib/retry";
 import { en } from "./en";
 import { ja } from "./ja";
 import { ko, type Dict, type Key } from "./ko";
@@ -47,12 +48,19 @@ function start() {
   started = true;
   setLang(current);
   let receivedChange = false;
+  const controller = new AbortController();
   const apply = (s: Pick<AppSettings, "resolvedLanguage">) => s.resolvedLanguage && setLang(s.resolvedLanguage as Lang);
   const ready = listen<AppSettings>("settings://changed", (e) => {
     receivedChange = true;
+    controller.abort();
     apply(e.payload);
   }).catch(() => {});
-  void ready.then(() => settingsApi.getAll()).then((s) => { if (!receivedChange) apply(s); }).catch(() => {});
+  void ready.then(() =>
+    retryWithBackoff(() => settingsApi.getAll(), {
+      delays: BOOT_HYDRATION_RETRY_DELAYS,
+      signal: controller.signal,
+    }),
+  ).then((s) => { if (!receivedChange) apply(s); }).catch(() => {});
 }
 
 export function t(key: Key, vars?: Record<string, string | number>): string {

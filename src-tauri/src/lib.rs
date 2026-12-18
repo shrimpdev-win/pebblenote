@@ -27,6 +27,7 @@ mod paths;
 mod protocol;
 mod recovery;
 mod retention;
+mod session;
 mod shortcuts;
 mod startup;
 mod state;
@@ -210,6 +211,8 @@ pub fn run() {
             match event {
                 RunEvent::ExitRequested { code: None, api, .. } => api.prevent_exit(),
                 RunEvent::Exit => {
+                    session::flush_on_exit(app);
+                    session::stop();
                     clipboard::paste::stop_foreground_tracking(app);
                     tray::shutdown_animation();
                 }
@@ -264,10 +267,11 @@ fn setup(app: &mut tauri::App, paths: &AppPaths) -> error::AppResult<()> {
     flyout::create(app.handle())?;
     clipboard::paste::start_foreground_tracking(app.handle())?;
     shortcuts::init(app.handle());
+    session::start(app.handle());
+    desk::start(app.handle());
     if let Err(e) = stickies::restore_staggered(app.handle()) {
         log::warn!("restore notes: {e}");
     }
-    desk::start(app.handle());
     ocr::start(app.handle());
     clipboard::start(app.handle());
     retention::start(app.handle());

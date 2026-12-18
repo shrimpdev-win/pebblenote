@@ -32,3 +32,18 @@ test("render failure recovery fits the smallest note and follows the selected la
   await expect.poll(() => page.evaluate(() => (window as any).__mock.calls.filter((call: any) => call.cmd === "note_flush_ack").map((call: any) => call.args)))
     .toEqual([{ id: 1, request: 73, success: false }]);
 });
+
+test("render failure recovery retries note_surface_ready past 3 transient failures", async ({ page }) => {
+  await page.clock.install();
+  await page.route(/\/src\/note\/Note\.tsx(?:\?.*)?$/, (route) => route.fulfill({
+    contentType: "text/javascript", body: 'export default function Note() { throw new Error("injected render failure"); }',
+  }));
+  await openApp(page, "note-1", { waitForView: false, failSurfaceTimes: 5 });
+  await expect(page.getByRole("button", { name: "Reload window", exact: true })).toBeVisible();
+  await expect.poll(() => page.evaluate(() => (window as any).__mock.surfaces.length)).toBeGreaterThanOrEqual(1);
+  for (const delay of [100, 250, 500, 1000, 1500, 2000]) {
+    await page.clock.runFor(delay);
+  }
+  await expect.poll(() => page.evaluate(() => (window as any).__mock.appliedSurfaces.length)).toBe(1);
+  expect(await page.evaluate(() => (window as any).__mock.surfaces.length)).toBeGreaterThanOrEqual(6);
+});

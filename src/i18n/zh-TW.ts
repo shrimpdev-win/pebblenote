@@ -239,7 +239,7 @@ export const zhTW: Dict = {
   "settings.general": "顯示與文字",
   "settings.background": "便利貼",
   "settings.autostart": "Windows 啟動時自動執行",
-  "settings.autostartHint": "登入後立即在系統匣中待命。",
+  "settings.autostartHint": "登入時在系統匣中待命，並自動還原已開啟的便利貼。",
   "settings.language": "語言",
   "settings.languageHint": "「Windows 預設」會依照 Windows 的顯示語言。",
   "settings.languageSystem": "Windows 預設（{lang}）",

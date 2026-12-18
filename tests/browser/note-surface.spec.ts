@@ -176,3 +176,97 @@ test("a held native surface update serializes later changes and applies only the
   ]);
   expect(await lastSurface(page)).toMatchObject({ background: "rgb(239, 230, 255)" });
 });
+
+test("transient native surface failures beyond 3 attempts recover via backoff without stranding the note", async ({ page }) => {
+  await page.clock.install();
+  await openApp(page, "note-1", {
+    generation, failSurfaceTimes: 5, holdSettingsReads: true, theme: "paper", note: { color: "blue" },
+  });
+  await expect.poll(() => page.evaluate(() => (window as any).__mock.pendingSettingsReads.length)).toBeGreaterThan(0);
+  await page.clock.pauseAt(new Date(Date.now() + 1000));
+  await page.evaluate(() => (window as any).__mock.releaseSettingsReads());
+  await expect.poll(() => surfaces(page)).toHaveLength(1);
+  expect(await page.evaluate(() => (window as any).__mock.appliedSurfaces)).toEqual([]);
+  await expect(page.getByRole("alert")).toHaveCount(0);
+
+  for (const [index, delay] of [100, 250, 500, 1000, 1500].entries()) {
+    await page.clock.runFor(delay);
+    await expect.poll(() => surfaces(page)).toHaveLength(index + 2);
+  }
+  await expect.poll(() => page.evaluate(() => (window as any).__mock.appliedSurfaces)).toEqual([
+    { generation, color: [195, 227, 255] },
+  ]);
+  await expect(page.getByRole("alert")).toHaveCount(0);
+});
+
+test("persistent native surface failures show recovery UI after all retries and recover on Retry", async ({ page }) => {
+  await page.clock.install();
+  await openApp(page, "note-1", {
+    generation, failSurfaceTimes: 20, holdSettingsReads: true, theme: "paper", note: { color: "blue" },
+  });
+  await expect.poll(() => page.evaluate(() => (window as any).__mock.pendingSettingsReads.length)).toBeGreaterThan(0);
+  await page.clock.pauseAt(new Date(Date.now() + 1000));
+  await page.evaluate(() => (window as any).__mock.releaseSettingsReads());
+  await expect.poll(() => surfaces(page)).toHaveLength(1);
+
+  for (const [index, delay] of [100, 250, 500, 1000, 1500, 2000, 3000].entries()) {
+    await page.clock.runFor(delay);
+    await expect.poll(() => surfaces(page)).toHaveLength(index + 2);
+  }
+  expect(await page.evaluate(() => (window as any).__mock.appliedSurfaces)).toEqual([]);
+  await expect(page.getByRole("alert")).toContainText("injected_surface_error");
+  const retry = page.getByRole("button", { name: "Retry", exact: true });
+  await expect(retry).toBeVisible();
+
+  await page.evaluate(() => { (window as any).__mock.failSurfaceTimes = 0; });
+  await retry.click();
+  await expect.poll(() => page.evaluate(() => (window as any).__mock.appliedSurfaces)).toEqual([
+    { generation, color: [195, 227, 255] },
+  ]);
+  await expect(page.getByRole("alert")).toHaveCount(0);
+});
+
+test("appearance changes mid-backoff cancel stale surface retries and apply the latest color immediately", async ({ page }) => {
+  await page.clock.install();
+  await openApp(page, "note-1", {
+    generation, failSurfaceTimes: 1, holdSettingsReads: true, note: { color: "blue" },
+  });
+  await expect.poll(() => page.evaluate(() => (window as any).__mock.pendingSettingsReads.length)).toBeGreaterThan(0);
+  await page.clock.pauseAt(new Date(Date.now() + 1000));
+  await page.evaluate(() => (window as any).__mock.releaseSettingsReads());
+  await expect.poll(() => surfaces(page)).toHaveLength(1);
+  expect(await page.evaluate(() => (window as any).__mock.appliedSurfaces)).toEqual([]);
+
+  await chooseColor(page, "Pink");
+  await expect.poll(() => page.evaluate(() => (window as any).__mock.appliedSurfaces)).toEqual([
+    { generation, color: [255, 228, 240] },
+  ]);
+  await page.clock.runFor(2000);
+  expect((await surfaces(page)).map((surface: any) => surface.args.color)).toEqual([
+    [227, 239, 255], [255, 228, 240],
+  ]);
+  await expect(page.getByRole("alert")).toHaveCount(0);
+});
+
+test("transient boot IPC failures for note, draft, settings, and flush listener recover automatically", async ({ page }) => {
+  await openApp(page, "note-1", {
+    generation,
+    theme: "paper",
+    note: { title: "Boot restored note", color: "blue" },
+    failNoteGetTimes: 3,
+    failDraftGetTimes: 3,
+    failSettingsGetTimes: 3,
+    failListenEvents: { "note://flush": 3 },
+  });
+  await expect(page.getByRole("textbox", { name: "Title", exact: true })).toHaveValue("Boot restored note");
+  await expect(page.locator("html")).toHaveAttribute("data-skin", "paper");
+  await expect.poll(() => page.evaluate(() => (window as any).__mock.appliedSurfaces)).toEqual([
+    { generation, color: [195, 227, 255] },
+  ]);
+  await expect(page.getByRole("alert")).toHaveCount(0);
+
+  await page.evaluate(() => (window as any).__mock.emit("note://flush", { id: 1, request: 99 }));
+  await expect.poll(() => page.evaluate(() =>
+    (window as any).__mock.calls.filter((call: any) => call.cmd === "note_flush_ack").map((call: any) => call.args),
+  )).toEqual([{ id: 1, request: 99, success: true }]);
+});

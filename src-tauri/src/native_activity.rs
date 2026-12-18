@@ -151,7 +151,7 @@ unsafe extern "system" fn subclass(hwnd: HWND, message: u32, wp: WPARAM, lp: LPA
     result
 }
 
-fn install(window: &WebviewWindow, memory: ICoreWebView2_19) -> Result<(), String> {
+fn install(window: &WebviewWindow, memory: ICoreWebView2_19, initial_signal: bool) -> Result<(), String> {
     let hwnd = window.hwnd().map_err(|error| error.to_string())?;
     let mut pid = 0;
     let thread = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
@@ -176,15 +176,22 @@ fn install(window: &WebviewWindow, memory: ICoreWebView2_19) -> Result<(), Strin
         "label": window.label(), "hwnd": hwnd.0 as usize, "threadId": thread, "token": token,
     }));
     // Handle an initially active window without relying on a new focus event.
-    signal(hwnd, 0);
+    // Loading sticky notes skip this initial hidden signal so boot hydration stays Normal.
+    if initial_signal {
+        signal(hwnd, 0);
+    }
     Ok(())
 }
 
 pub(crate) fn attach(window: &WebviewWindow) {
+    attach_with_initial_signal(window, true);
+}
+
+pub(crate) fn attach_with_initial_signal(window: &WebviewWindow, initial_signal: bool) {
     let target = window.clone();
     if let Err(error) = window.with_webview(move |webview| {
         let result = unsafe { webview.controller().CoreWebView2() }.and_then(|core| core.cast())
-            .map_err(|error| error.to_string()).and_then(|memory| install(&target, memory));
+            .map_err(|error| error.to_string()).and_then(|memory| install(&target, memory, initial_signal));
         if let Err(error) = result {
             log::warn!("native activity observer unavailable ({}): {error}", target.label());
             // Missing registration also makes future visible refresh/Low requests

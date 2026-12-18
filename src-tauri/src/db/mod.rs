@@ -54,3 +54,40 @@ pub fn now_ms() -> i64 {
         .map(|d| d.as_millis() as i64)
         .unwrap_or_default()
 }
+
+/// Best-effort non-blocking WAL checkpoint for OS session shutdown / clean exit.
+/// `PASSIVE` never waits on concurrent readers or writers, and a short pool timeout
+/// guarantees the UI thread is never stalled during `WM_ENDSESSION`.
+pub fn checkpoint_passive(pool: &Pool) {
+    match pool.get_timeout(std::time::Duration::from_millis(200)) {
+        Ok(conn) => {
+            if let Err(error) = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);") {
+                log::warn!("sqlite passive wal_checkpoint: {error}");
+            }
+        }
+        Err(error) => {
+            log::warn!("sqlite wal_checkpoint pool: {error}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn passive_wal_checkpoint_flushes_committed_visible_notes() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("checkpoint.db");
+        let pool = open(&db_path).unwrap();
+        {
+            let conn = pool.get().unwrap();
+            let note = notes::create(&conn, &notes::NewNote { at: 1, ..Default::default() }).unwrap();
+            assert!(note.visible);
+        }
+        checkpoint_passive(&pool);
+        let conn = pool.get().unwrap();
+        let visible = notes::visible_windows(&conn).unwrap();
+        assert_eq!(visible.len(), 1);
+    }
+}

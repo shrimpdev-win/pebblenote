@@ -4,18 +4,23 @@
 //! browser policy, not a memory cap, OS working-set trim, or webview suspension.
 //! Restore Normal before showing/focusing a window; Low does not reset itself.
 
-use std::sync::{Once, OnceLock};
+use std::sync::{Arc, Mutex, Once, OnceLock};
 use std::time::{Duration, Instant};
 
 use tauri::{Manager, WebviewWindow, WindowEvent};
 use webview2_com::Microsoft::Web::WebView2::Win32::{
     COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
     COREWEBVIEW2_PROCESS_FAILED_KIND, COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED,
-    COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED, ICoreWebView2_19,
+    COREWEBVIEW2_PROCESS_FAILED_KIND_FRAME_RENDER_PROCESS_EXITED,
+    COREWEBVIEW2_PROCESS_FAILED_KIND_GPU_PROCESS_EXITED,
+    COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED,
+    COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_UNRESPONSIVE, COREWEBVIEW2_WEB_ERROR_STATUS,
+    COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED, ICoreWebView2, ICoreWebView2_19,
 };
-use webview2_com::ProcessFailedEventHandler;
-use windows::core::Interface;
+use webview2_com::{NavigationCompletedEventHandler, ProcessFailedEventHandler};
+use windows::core::{BOOL, HSTRING, Interface, PWSTR};
 use windows::Win32::Foundation::HWND;
+use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, IsWindow, IsWindowVisible};
 
 /// Browser arguments for every WebView. They all share one WebView2 environment, which
@@ -27,54 +32,227 @@ pub const BROWSER_ARGS: &str = "--disable-features=msWebOOUI,msPdfOOUI,msSmartSc
 
 /// A browser process that dies this soon after start is not restarted, to avoid a loop.
 const RESTART_AFTER: Duration = Duration::from_secs(60);
+const RECOVERY_WINDOW: Duration = Duration::from_secs(30);
+const RECOVERY_COOLDOWN: Duration = Duration::from_millis(1000);
+const RECOVERY_MAX_ATTEMPTS: usize = 3;
+const NAVIGATION_RETRY_DELAY: Duration = Duration::from_millis(300);
 static STARTED: OnceLock<Instant> = OnceLock::new();
 static RESTARTING: Once = Once::new();
 
-/// Recovers from WebView2 process failures (PRD-0.2 A-07). A dead renderer leaves a blank
-/// window that never answers save/flush requests, which used to stall hiding and quitting for
-/// 30 s: the page is reloaded instead, and notes restore their text from the native journal.
+#[derive(Debug, Default)]
+struct RecoveryLimiter {
+    window_start: Option<Instant>,
+    last_attempt: Option<Instant>,
+    attempts: usize,
+}
+
+impl RecoveryLimiter {
+    fn allow(&mut self, now: Instant) -> bool {
+        if self.last_attempt.is_some_and(|at| now.saturating_duration_since(at) < RECOVERY_COOLDOWN) {
+            return false;
+        }
+        if self.window_start.is_some_and(|start| now.saturating_duration_since(start) >= RECOVERY_WINDOW) {
+            self.window_start = Some(now);
+            self.attempts = 0;
+        }
+        if self.attempts >= RECOVERY_MAX_ATTEMPTS {
+            return false;
+        }
+        self.window_start.get_or_insert(now);
+        self.last_attempt = Some(now);
+        self.attempts += 1;
+        true
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProcessFailureAction {
+    RestartBrowser,
+    RecoverPage,
+    Ignore,
+}
+
+fn process_failure_action(kind: COREWEBVIEW2_PROCESS_FAILED_KIND) -> ProcessFailureAction {
+    if kind == COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED {
+        ProcessFailureAction::RestartBrowser
+    } else if kind == COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED
+        || kind == COREWEBVIEW2_PROCESS_FAILED_KIND_FRAME_RENDER_PROCESS_EXITED
+        || kind == COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_UNRESPONSIVE
+        || kind == COREWEBVIEW2_PROCESS_FAILED_KIND_GPU_PROCESS_EXITED
+    {
+        ProcessFailureAction::RecoverPage
+    } else {
+        ProcessFailureAction::Ignore
+    }
+}
+
+fn should_recover_navigation(is_success: bool, status: COREWEBVIEW2_WEB_ERROR_STATUS) -> bool {
+    !is_success && status != COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED
+}
+
+pub(crate) fn is_blank_source(source: &str) -> bool {
+    let trimmed = source.trim();
+    trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("about:blank")
+        || trimmed.to_ascii_lowercase().starts_with("chrome-error://")
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RecoveryTarget<'a> {
+    Navigate(&'a str),
+    Reload,
+}
+
+fn choose_recovery_target<'a>(current_source: &'a str, initial_url: Option<&'a str>) -> RecoveryTarget<'a> {
+    if is_blank_source(current_source)
+        && let Some(url) = initial_url
+        && !is_blank_source(url)
+    {
+        return RecoveryTarget::Navigate(url);
+    }
+    RecoveryTarget::Reload
+}
+
+fn read_source(core: &ICoreWebView2) -> String {
+    let mut raw = PWSTR::null();
+    if unsafe { core.Source(&mut raw) }.is_err() || raw.is_null() {
+        return String::new();
+    }
+    let text = unsafe { raw.to_string() }.unwrap_or_default();
+    unsafe { CoTaskMemFree(Some(raw.0.cast())) };
+    text
+}
+
+fn recover_core(core: &ICoreWebView2, initial_url: Option<&str>) -> windows::core::Result<()> {
+    let current = read_source(core);
+    match choose_recovery_target(&current, initial_url) {
+        RecoveryTarget::Navigate(url) => {
+            let wide = HSTRING::from(url);
+            unsafe { core.Navigate(&wide) }
+        }
+        RecoveryTarget::Reload => unsafe { core.Reload() },
+    }
+}
+
+/// Reloads or re-navigates a stuck WebView2 window on the owning UI thread.
+/// When initial navigation never committed (`about:blank` / `chrome-error://`), navigates
+/// directly to `fallback_url` instead of calling `Reload()` on a blank page.
+pub fn recover_window(window: &WebviewWindow, fallback_url: Option<String>) {
+    let label = window.label().to_owned();
+    let dispatch_label = label.clone();
+    if let Err(error) = window.with_webview(move |webview| {
+        let result = unsafe { webview.controller().CoreWebView2() }
+            .and_then(|core| recover_core(&core, fallback_url.as_deref()));
+        if let Err(error) = result {
+            log::warn!("WebView2 recovery failed ({label}): {error}");
+        }
+    }) {
+        log::warn!("dispatch WebView2 recovery ({dispatch_label}): {error}");
+    }
+}
+
+/// Recovers from WebView2 process failures (PRD-0.2 A-07). A dead/unresponsive renderer or
+/// crashed GPU process leaves a blank or stalled window: the page is recovered with a bounded
+/// cooldown/retry budget, and notes restore their text from the native journal.
 /// If the browser process itself exits, no WebView can recover, so the app restarts.
 pub fn watch_process_failure(window: &WebviewWindow) {
+    watch_process_failure_with_url(window, None);
+}
+
+pub fn watch_process_failure_with_url(
+    window: &WebviewWindow,
+    initial_url: Option<Arc<Mutex<Option<String>>>>,
+) {
     STARTED.get_or_init(Instant::now);
     let app = window.app_handle().clone();
     let label = window.label().to_owned();
     let dispatch_label = label.clone();
+    let limiter = Arc::new(Mutex::new(RecoveryLimiter::default()));
     if let Err(error) = window.with_webview(move |webview| {
-        let handler_label = label.clone();
         let result = (|| -> windows::core::Result<()> {
             let core = unsafe { webview.controller().CoreWebView2()? };
-            let label = handler_label;
+
+            let proc_app = app.clone();
+            let proc_label = label.clone();
+            let proc_limiter = limiter.clone();
+            let proc_url = initial_url.clone();
             let handler = ProcessFailedEventHandler::create(Box::new(move |sender, args| {
                 let Some(args) = args else { return Ok(()) };
                 let mut kind = COREWEBVIEW2_PROCESS_FAILED_KIND::default();
                 unsafe { args.ProcessFailedKind(&mut kind)? };
-                log::error!("WebView2 process failed in {label}: kind {}", kind.0);
+                log::error!("WebView2 process failed in {proc_label}: kind {}", kind.0);
                 #[cfg(feature = "native-validation")]
-                crate::validation::record("webview_process_failed", serde_json::json!({"label": label, "kind": kind.0}));
-                if kind == COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED {
-                    if let Some(sender) = sender {
-                        unsafe { sender.Reload()? };
-                    }
-                } else if kind == COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED {
-                    let app = app.clone();
-                    RESTARTING.call_once(move || {
-                        if STARTED.get().is_some_and(|at| at.elapsed() >= RESTART_AFTER) {
-                            log::error!("WebView2 browser process exited; restarting");
-                            app.restart();
+                crate::validation::record("webview_process_failed", serde_json::json!({"label": proc_label, "kind": kind.0}));
+                match process_failure_action(kind) {
+                    ProcessFailureAction::RecoverPage => {
+                        if proc_limiter.lock().unwrap_or_else(|e| e.into_inner()).allow(Instant::now()) {
+                            if let Some(sender) = sender {
+                                let target = proc_url.as_ref().and_then(|u| u.lock().unwrap_or_else(|e| e.into_inner()).clone());
+                                if let Err(error) = recover_core(&sender, target.as_deref()) {
+                                    log::warn!("WebView2 process recovery failed ({proc_label}): {error}");
+                                }
+                            }
                         } else {
-                            crate::startup::show_error(&crate::i18n::tf("startup.failed", &[
-                                ("e", &"WebView2 stopped right after start"),
-                                ("data", &app.state::<crate::state::AppState>().paths.root.display()),
-                                ("logs", &app.state::<crate::state::AppState>().paths.logs.display()),
-                            ]));
-                            std::process::exit(1);
+                            log::warn!("WebView2 process recovery throttled ({proc_label}): kind {}", kind.0);
                         }
-                    });
+                    }
+                    ProcessFailureAction::RestartBrowser => {
+                        let app = proc_app.clone();
+                        RESTARTING.call_once(move || {
+                            if STARTED.get().is_some_and(|at| at.elapsed() >= RESTART_AFTER) {
+                                log::error!("WebView2 browser process exited; restarting");
+                                app.restart();
+                            } else {
+                                crate::startup::show_error(&crate::i18n::tf("startup.failed", &[
+                                    ("e", &"WebView2 stopped right after start"),
+                                    ("data", &app.state::<crate::state::AppState>().paths.root.display()),
+                                    ("logs", &app.state::<crate::state::AppState>().paths.logs.display()),
+                                ]));
+                                std::process::exit(1);
+                            }
+                        });
+                    }
+                    ProcessFailureAction::Ignore => {}
                 }
                 Ok(())
             }));
             let mut token = 0i64;
-            unsafe { core.add_ProcessFailed(&handler, &mut token) }
+            unsafe { core.add_ProcessFailed(&handler, &mut token)? };
+
+            let nav_app = app.clone();
+            let nav_label = label.clone();
+            let nav_limiter = limiter.clone();
+            let nav_url = initial_url;
+            let nav_handler = NavigationCompletedEventHandler::create(Box::new(move |_, args| {
+                let Some(args) = args else { return Ok(()) };
+                let mut is_success = BOOL(1);
+                let mut status = COREWEBVIEW2_WEB_ERROR_STATUS::default();
+                unsafe {
+                    args.IsSuccess(&mut is_success)?;
+                    args.WebErrorStatus(&mut status)?;
+                }
+                if should_recover_navigation(is_success.as_bool(), status) {
+                    log::warn!("WebView2 navigation failed in {nav_label}: status {}", status.0);
+                    if nav_limiter.lock().unwrap_or_else(|e| e.into_inner()).allow(Instant::now()) {
+                        let app = nav_app.clone();
+                        let label = nav_label.clone();
+                        let target = nav_url.as_ref().and_then(|u| u.lock().unwrap_or_else(|e| e.into_inner()).clone());
+                        tauri::async_runtime::spawn(async move {
+                            let _ = tauri::async_runtime::spawn_blocking(|| {
+                                std::thread::sleep(NAVIGATION_RETRY_DELAY);
+                            }).await;
+                            if let Some(window) = app.get_webview_window(&label) {
+                                recover_window(&window, target);
+                            }
+                        });
+                    } else {
+                        log::warn!("WebView2 navigation recovery throttled ({nav_label}): status {}", status.0);
+                    }
+                }
+                Ok(())
+            }));
+            let mut nav_token = 0i64;
+            unsafe { core.add_NavigationCompleted(&nav_handler, &mut nav_token) }
         })();
         if let Err(error) = result {
             log::warn!("WebView2 failure handler unavailable ({label}): {error}");
@@ -294,6 +472,23 @@ pub fn attach(window: &WebviewWindow, initially_active: bool) {
     });
 }
 
+/// Variant for restoring sticky notes: installs the native activity observer without
+/// immediately throttling a hidden loading WebView2 to Low. The caller transitions the
+/// note via `refresh()` after it is presented on screen (or `low()` if explicitly hidden).
+pub fn attach_deferred_low(window: &WebviewWindow) {
+    crate::native_activity::attach_with_initial_signal(window, false);
+    set(window, MemoryRequest::Explicit(true));
+    let (app, label) = (window.app_handle().clone(), window.label().to_owned());
+    window.on_window_event(move |event| {
+        if let WindowEvent::Focused(_) = event
+            && let Some(window) = app.get_webview_window(&label)
+            && crate::passive_show::is_visible(&window)
+        {
+            refresh(&window);
+        }
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -336,5 +531,65 @@ mod tests {
         }
         let explicit = MemoryRequest::Explicit(false).resolve(|| Ok(NativeActivity { visible: true, foreground: true, observed: true }));
         assert!(!explicit.active, "working observer preserves explicit Low semantics");
+    }
+
+    #[test]
+    fn process_failure_classifier_handles_renderer_frame_unresponsive_gpu_and_browser() {
+        assert_eq!(
+            process_failure_action(COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED),
+            ProcessFailureAction::RestartBrowser
+        );
+        for kind in [
+            COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED,
+            COREWEBVIEW2_PROCESS_FAILED_KIND_FRAME_RENDER_PROCESS_EXITED,
+            COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_UNRESPONSIVE,
+            COREWEBVIEW2_PROCESS_FAILED_KIND_GPU_PROCESS_EXITED,
+        ] {
+            assert_eq!(process_failure_action(kind), ProcessFailureAction::RecoverPage);
+        }
+        assert_eq!(
+            process_failure_action(COREWEBVIEW2_PROCESS_FAILED_KIND(999)),
+            ProcessFailureAction::Ignore
+        );
+    }
+
+    #[test]
+    fn navigation_recovery_ignores_success_and_canceled_and_navigates_when_blank() {
+        assert!(!should_recover_navigation(true, COREWEBVIEW2_WEB_ERROR_STATUS(0)));
+        assert!(!should_recover_navigation(false, COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED));
+        assert!(should_recover_navigation(false, COREWEBVIEW2_WEB_ERROR_STATUS(7))); // timeout
+
+        assert_eq!(
+            choose_recovery_target("about:blank", Some("http://tauri.localhost/index.html")),
+            RecoveryTarget::Navigate("http://tauri.localhost/index.html")
+        );
+        assert_eq!(
+            choose_recovery_target("", Some("http://tauri.localhost/index.html")),
+            RecoveryTarget::Navigate("http://tauri.localhost/index.html")
+        );
+        assert_eq!(
+            choose_recovery_target("chrome-error://chromewebdata/", Some("http://tauri.localhost/index.html")),
+            RecoveryTarget::Navigate("http://tauri.localhost/index.html")
+        );
+        assert_eq!(
+            choose_recovery_target("http://tauri.localhost/index.html", Some("http://tauri.localhost/index.html")),
+            RecoveryTarget::Reload
+        );
+        assert_eq!(choose_recovery_target("about:blank", None), RecoveryTarget::Reload);
+    }
+
+    #[test]
+    fn recovery_limiter_enforces_cooldown_and_window_budget() {
+        let mut limiter = RecoveryLimiter::default();
+        let t0 = Instant::now();
+        assert!(limiter.allow(t0));
+        // Cooldown suppresses rapid bursts (e.g. GPU + renderer failure together).
+        assert!(!limiter.allow(t0 + Duration::from_millis(500)));
+        assert!(limiter.allow(t0 + Duration::from_millis(1200)));
+        assert!(limiter.allow(t0 + Duration::from_millis(2500)));
+        // Budget exhausted (3 attempts within 30s).
+        assert!(!limiter.allow(t0 + Duration::from_millis(5000)));
+        // Window resets after 30s.
+        assert!(limiter.allow(t0 + RECOVERY_WINDOW + Duration::from_secs(1)));
     }
 }

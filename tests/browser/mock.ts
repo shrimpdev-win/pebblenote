@@ -69,6 +69,8 @@ export async function openApp(page: Page, label: "flyout" | "settings" | "librar
   note?: object; notes?: object[]; settings?: object; clips?: object[]; generation?: string;
   holdNoteReads?: boolean; holdSettingsReads?: boolean; holdSurface?: boolean;
   waitForNoteReady?: boolean; failSurfaceTimes?: number;
+  failNoteGetTimes?: number; failDraftGetTimes?: number; failSettingsGetTimes?: number;
+  failListenEvents?: Record<string, number>;
   waitForView?: boolean;
   emitNoteSaveEvents?: boolean;
 } = {}) {
@@ -107,6 +109,10 @@ export async function openApp(page: Page, label: "flyout" | "settings" | "librar
       holdNoteReads: options.holdNoteReads ?? false, pendingNoteReads: [] as (() => void)[],
       holdSurface: options.holdSurface ?? false, pendingSurfaces: [] as (() => void)[],
       failSurfaceTimes: options.failSurfaceTimes ?? 0,
+      failNoteGetTimes: options.failNoteGetTimes ?? 0,
+      failDraftGetTimes: options.failDraftGetTimes ?? 0,
+      failSettingsGetTimes: options.failSettingsGetTimes ?? 0,
+      failListenEvents: { ...(options.failListenEvents ?? {}) } as Record<string, number>,
       surfaces: [] as any[], appliedSurfaces: [] as any[],
       deskPin: "ok", itemPick: "ok",
       items: (options.items ?? []).map((item, index) => ({ id: index + 1, path: `C:\\Items\\item${index + 1}`, label: `Item ${index + 1}`, missing: false, ...item })),
@@ -131,6 +137,10 @@ export async function openApp(page: Page, label: "flyout" | "settings" | "librar
       async invoke(cmd: string, args: any = {}) {
         mock.calls.push({ cmd, args });
         if (cmd === "plugin:event|listen") {
+          if ((mock.failListenEvents[args.event] ?? 0) > 0) {
+            mock.failListenEvents[args.event]--;
+            throw new Error(`injected_listen_error:${args.event}`);
+          }
           if (!listeners.has(args.event)) listeners.set(args.event, new Set());
           listeners.get(args.event)!.add(args.handler);
           return args.handler;
@@ -138,6 +148,10 @@ export async function openApp(page: Page, label: "flyout" | "settings" | "librar
         if (cmd === "plugin:event|unlisten") { listeners.get(args.event)?.delete(args.eventId ?? args.id); return; }
         if (cmd === "plugin:event|emit") { mock.emit(args.event, args.payload); return; }
         if (cmd === "settings_get_all") {
+          if (mock.failSettingsGetTimes > 0) {
+            mock.failSettingsGetTimes--;
+            throw new Error("injected_settings_read_error");
+          }
           const result = { ...settings };
           if (mock.holdSettingsReads) await new Promise<void>((resolve) => mock.pendingSettingsReads.push(resolve));
           return result;
@@ -276,12 +290,20 @@ export async function openApp(page: Page, label: "flyout" | "settings" | "librar
         if (cmd === "data_export") return { notes: 1, clips: 2, images: 3, missingImages: 4 };
         if (cmd === "notes_all_hidden" || cmd === "flyout_pinned") return false;
         if (cmd === "note_get") {
+          if (mock.failNoteGetTimes > 0) {
+            mock.failNoteGetTimes--;
+            throw new Error("injected_note_read_error");
+          }
           const result = { ...note };
           if (mock.holdNoteReads) await new Promise<void>((resolve) => mock.pendingNoteReads.push(resolve));
           return result;
         }
         if (cmd === "note_draft_get") {
           if (mock.draftRead === "fail") throw new Error("injected_draft_read_error");
+          if (mock.failDraftGetTimes > 0) {
+            mock.failDraftGetTimes--;
+            throw new Error("injected_draft_read_error");
+          }
           if (mock.draftSession !== args.session) mock.draftRevision = 0;
           mock.draftSession = args.session;
           return { checkpoint: mock.nativeDraft, localAfter: mock.localAfter };

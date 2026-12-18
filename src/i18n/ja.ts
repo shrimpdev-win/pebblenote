@@ -239,7 +239,7 @@ export const ja: Dict = {
   "settings.general": "画面・文字",
   "settings.background": "付箋",
   "settings.autostart": "Windows の起動時に自動実行",
-  "settings.autostartHint": "サインインするとすぐにタスクトレイで待機します。",
+  "settings.autostartHint": "サインイン時にタスクトレイで待機し、開いていた付箋を自動で復元します。",
   "settings.language": "言語",
   "settings.languageHint": "「Windows の既定」は Windows の表示言語に従います。",
   "settings.languageSystem": "Windows の既定 ({lang})",

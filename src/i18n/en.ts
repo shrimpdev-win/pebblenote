@@ -239,7 +239,7 @@ export const en: Dict = {
   "settings.general": "Display & text",
   "settings.background": "Notes",
   "settings.autostart": "Start with Windows",
-  "settings.autostartHint": "Waits in the system tray as soon as you sign in.",
+  "settings.autostartHint": "Starts in the system tray on sign-in and automatically restores open sticky notes.",
   "settings.language": "Language",
   "settings.languageHint": "Windows default follows your Windows display language.",
   "settings.languageSystem": "Windows default ({lang})",

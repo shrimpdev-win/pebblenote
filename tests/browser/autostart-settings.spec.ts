@@ -92,3 +92,21 @@ for (const [language, message] of [
     await expect(page.getByRole("alert")).not.toContainText("Could not read Windows startup status");
   });
 }
+
+for (const [language, hint] of [
+  ["en", "Starts in the system tray on sign-in and automatically restores open sticky notes."],
+  ["ko", "로그인하면 트레이에서 대기하고, 열어 둔 메모를 자동으로 복원합니다."],
+  ["ja", "サインイン時にタスクトレイで待機し、開いていた付箋を自動で復元します。"],
+  ["zh-CN", "登录时在系统托盘中待命，并自动恢复已打开的便笺。"],
+  ["zh-TW", "登入時在系統匣中待命，並自動還原已開啟的便利貼。"],
+]) {
+  test(`startup hint explains tray standby and automatic note restore in ${language}`, async ({ page }) => {
+    await openApp(page, "settings");
+    await page.evaluate((language) => {
+      const mock = (window as any).__mock;
+      Object.assign(mock.settings, { language, resolvedLanguage: language });
+      mock.emit("settings://changed", { ...mock.settings });
+    }, language);
+    await expect(page.getByText(hint, { exact: true })).toBeVisible();
+  });
+}
