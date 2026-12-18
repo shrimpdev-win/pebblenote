@@ -27,9 +27,13 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.98.0
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: src-tauri -> ../target
+          workspaces: |
+            src-tauri -> ../target
+            installer -> ../target
       - run: pnpm install --frozen-lockfile
       - run: pnpm test
       - run: pnpm build
       - run: cargo test --locked
         working-directory: src-tauri
+      - run: cargo test --locked
+        working-directory: installer

@@ -10,7 +10,7 @@ Clipboard history and desktop sticky notes for Windows. Everything stays on your
 
 [![Checks](https://github.com/shrimpdev-win/pebblenote/actions/workflows/check.yml/badge.svg)](https://github.com/shrimpdev-win/pebblenote/actions/workflows/check.yml)
 [![License: GPL-3.0-only](https://img.shields.io/badge/License-GPL--3.0--only-blue.svg)](LICENSE)
-[![Version 0.3.1](https://img.shields.io/badge/version-0.3.1-blue.svg)](https://shrimpdev.win/en/programs/pebblenote/)
+[![Version 0.3.2](https://img.shields.io/badge/version-0.3.2-blue.svg)](https://shrimpdev.win/en/programs/pebblenote/)
 ![Stack](https://img.shields.io/badge/stack-Tauri%202%20%C2%B7%20React%2019%20%C2%B7%20Rust-orange.svg)
 ![Platform](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011%20x64-lightgrey.svg)
 ![Languages](https://img.shields.io/badge/UI-Korean%20%C2%B7%20English%20%C2%B7%20Japanese%20%C2%B7%20Chinese-informational.svg)

@@ -37,6 +37,7 @@ src-tauri/.cargo/
 
 # Project-local Windows CI caches and build output
 /target/
+/installer/target/
 /.pnpm-store/
 /.cache/ms-playwright/
 

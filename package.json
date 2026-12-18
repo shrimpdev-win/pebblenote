@@ -1,7 +1,7 @@
 {
   "name": "pebblenote",
   "private": true,
-  "version": "0.3.1",
+  "version": "0.3.2",
   "description": "Clipboard history and desktop sticky notes",
   "license": "GPL-3.0-only",
   "author": "shrimpdev",
@@ -18,7 +18,9 @@
     "test": "node --experimental-strip-types --test tests/*.test.ts",
     "test:browser": "playwright test",
     "preview": "vite preview",
-    "tauri": "tauri"
+    "tauri": "tauri",
+    "build:setup": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-windows-setup.ps1",
+    "package": "pnpm tauri build && pnpm build:setup"
   },
   "dependencies": {
     "@tauri-apps/api": "^2",
