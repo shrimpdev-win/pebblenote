@@ -43,7 +43,7 @@ test("a note pinned to the desktop says so in its bar, stays editable and is nev
   // The chip sits just before the bar's buttons; Settings is where the placement is changed.
   const order = await page.locator("[data-note-surface] > [data-tauri-drag-region]").evaluate((bar) =>
     [...bar.children].map((child) => child.getAttribute("data-note-place") ?? child.getAttribute("aria-label") ?? child.tagName.toLowerCase()));
-  expect(order.slice(-4)).toEqual(["desk", "Open the note library (all notes, hidden notes)", "Settings for this note (colour, background, placement)", "Hide (you can reopen it from the library)"]);
+  expect(order.slice(-5)).toEqual(["desk", "Lock editing", "Open the note library (all notes, hidden notes)", "Settings for this note (colour, background, placement)", "Hide (you can reopen it from the library)"]);
   expect(await calls(page, "note_flush_ack")).toEqual([]);
   await expect(page.locator(".tiptap")).toHaveAttribute("contenteditable", "true");
   await page.locator(".tiptap").click();

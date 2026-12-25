@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use tauri::{
@@ -142,6 +142,38 @@ impl SurfaceSlot {
             initial_url: Arc::new(Mutex::new(None)),
             presentation: Mutex::new(presentation),
         })
+    }
+
+    /// Whether a note that should be on screen is not. `native_visible` runs with
+    /// `presentation` unlocked, for the reason given on [`Self::snapshot`].
+    fn is_unshown(&self, native_visible: impl FnOnce() -> bool) -> bool {
+        let (desired_visible, shown) = {
+            let state = self.presentation.lock().unwrap_or_else(|e| e.into_inner());
+            (state.desired_visible, state.shown)
+        };
+        desired_visible && (!shown || !native_visible())
+    }
+
+    /// Off the UI thread, every HWND lookup waits for the event loop to answer, and the
+    /// event loop itself locks `presentation` in `queue_surface`. The lookups must therefore
+    /// run with the lock released, or both threads wait for each other forever. The state may
+    /// change in between, so each recovery action checks `desired_visible` again under the lock.
+    fn snapshot(&self, hwnd_valid: impl FnOnce() -> bool, native_visible: impl FnOnce() -> bool) -> SurfaceSnapshot {
+        let (hwnd_valid, native_visible) = (hwnd_valid(), native_visible());
+        let state = self.presentation.lock().unwrap_or_else(|e| e.into_inner());
+        SurfaceSnapshot {
+            window_exists: true,
+            hwnd_valid,
+            native_visible,
+            desired_visible: state.desired_visible,
+            prepared: state.prepared,
+            ready: state.ready,
+            shown: state.shown,
+            announced: state.announced,
+            age: self.created.elapsed(),
+            recovery_attempts: state.recovery_attempts,
+            since_last_recovery: state.last_recovery.map(|at| at.elapsed()),
+        }
     }
 }
 
@@ -437,8 +469,40 @@ fn sleep_interruptible(duration: Duration, stop: impl Fn() -> bool) -> bool {
     }
 }
 
+/// Only the end of the session stops note restoration for good. A storage transition
+/// (closing or trashing one note, a quit that may still be cancelled) is waited out
+/// by [`settled_storage`] instead, so the remaining notes still open afterwards.
 fn restore_stopped() -> bool {
-    crate::lifecycle::is_transitioning() || crate::session::is_shutting_down()
+    crate::session::is_shutting_down()
+}
+
+/// Returns the storage guard once no transition is running, or `None` when stopped.
+/// A transition starts under the storage lock, so none can begin while the guard is held.
+/// The lock is released between checks because the running transition may need it.
+fn settled_storage() -> Option<MutexGuard<'static, ()>> {
+    settle(restore_stopped, crate::lifecycle::is_transitioning)
+}
+
+fn settle(stopped: impl Fn() -> bool, transitioning: impl Fn() -> bool) -> Option<MutexGuard<'static, ()>> {
+    let mut announced = false;
+    loop {
+        {
+            let storage = crate::storage::lock();
+            if stopped() {
+                return None;
+            }
+            if !transitioning() {
+                return Some(storage);
+            }
+        }
+        if !announced {
+            announced = true;
+            log::info!("note restore waiting for a storage transition to finish");
+            #[cfg(feature = "native-validation")]
+            crate::validation::record("restore_paused", serde_json::json!({ "reason": "storage_transition" }));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 enum LiveVisibility {
@@ -530,10 +594,9 @@ fn open_window_with_retry(app: &AppHandle, initial_note: &notes::WindowState) ->
                     return OpenAttempt::Stopped;
                 }
                 let next_state = {
-                    let _storage = crate::storage::lock();
-                    if restore_stopped() {
+                    let Some(_storage) = settled_storage() else {
                         return OpenAttempt::Stopped;
-                    }
+                    };
                     live_visible_note(app, current.id)
                 };
                 match next_state {
@@ -656,8 +719,7 @@ fn has_unshown_visible_notes(app: &AppHandle) -> bool {
         let Some(slot) = slot else {
             return true;
         };
-        let state = slot.presentation.lock().unwrap_or_else(|e| e.into_inner());
-        if state.desired_visible && (!state.shown || !crate::passive_show::is_visible(&window)) {
+        if slot.is_unshown(|| crate::passive_show::is_visible(&window)) {
             return true;
         }
     }
@@ -716,8 +778,10 @@ fn reconcile_open_notes(app: &AppHandle, reason: &str) {
         // Re-verify live DB visibility & lifecycle state under a brief storage lock before
         // acting on each note so a concurrently hidden/trashed note can never be resurrected.
         let live_note = {
-            let _storage = crate::storage::lock();
-            if ALL_HIDDEN.load(Ordering::Relaxed) || restore_stopped() {
+            let Some(_storage) = settled_storage() else {
+                return;
+            };
+            if ALL_HIDDEN.load(Ordering::Relaxed) {
                 return;
             }
             match live_visible_note(app, id) {
@@ -761,25 +825,10 @@ fn reconcile_open_notes(app: &AppHandle, reason: &str) {
                 },
                 true,
             ),
-            (Some(w), Some(slot)) => {
-                let state = slot.presentation.lock().unwrap_or_else(|e| e.into_inner());
-                (
-                    SurfaceSnapshot {
-                        window_exists: true,
-                        hwnd_valid: crate::passive_show::is_valid_hwnd(w),
-                        native_visible: crate::passive_show::is_visible(w),
-                        desired_visible: state.desired_visible,
-                        prepared: state.prepared,
-                        ready: state.ready,
-                        shown: state.shown,
-                        announced: state.announced,
-                        age: slot.created.elapsed(),
-                        recovery_attempts: state.recovery_attempts,
-                        since_last_recovery: state.last_recovery.map(|at| at.elapsed()),
-                    },
-                    false,
-                )
-            }
+            (Some(w), Some(slot)) => (
+                slot.snapshot(|| crate::passive_show::is_valid_hwnd(w), || crate::passive_show::is_visible(w)),
+                false,
+            ),
         };
 
         let action = decide_reconcile_action(snapshot, ALL_HIDDEN.load(Ordering::Relaxed), missing_slot);
@@ -863,8 +912,10 @@ fn reconcile_open_notes(app: &AppHandle, reason: &str) {
                     }
                     destroy_and_wait_gone(app, &w, slot.as_ref());
                     let fresh = {
-                        let _storage = crate::storage::lock();
-                        if ALL_HIDDEN.load(Ordering::Relaxed) || restore_stopped() {
+                        let Some(_storage) = settled_storage() else {
+                            return;
+                        };
+                        if ALL_HIDDEN.load(Ordering::Relaxed) {
                             return;
                         }
                         live_visible_note(app, live_note.id)
@@ -929,6 +980,9 @@ pub fn restore_staggered(app: &AppHandle) -> AppResult<()> {
     {
         SURFACE_Z.fetch_max(z, Ordering::Relaxed);
     }
+    if let Some(notes) = &initial_notes {
+        log::info!("restoring {} open notes; hidden notes stay in the library", notes.len());
+    }
     RESTORE_SYNC.begin_restore();
     let app = app.clone();
     if let Err(error) = std::thread::Builder::new().name("note-restore".into()).spawn(move || {
@@ -951,18 +1005,17 @@ pub fn restore_staggered(app: &AppHandle) -> AppResult<()> {
         let mut restore_queue = RestoreQueue::new();
         for note in notes.iter().rev() {
             if !restore_queue.before_open() { return; }
-            // Check transition and live DB visibility briefly under storage::lock(),
+            // Wait out any transition, check live DB visibility briefly under storage::lock(),
             // then RELEASE before WebviewWindowBuilder::build() so already-spawned notes'
             // `note_draft_get` is never starved and concurrently hidden/trashed notes
             // are never resurrected.
             let live_note = {
-                let _storage = crate::storage::lock();
-                if restore_stopped() {
+                let Some(_storage) = settled_storage() else {
                     #[cfg(feature = "native-validation")]
-                    crate::validation::record("restore_cancelled", serde_json::json!({ "reason": "storage_transition_before_create", "label": label(note.id) }));
-                    log::info!("note restore stopped by a storage transition");
+                    crate::validation::record("restore_cancelled", serde_json::json!({ "reason": "session_shutdown_before_create", "label": label(note.id) }));
+                    log::info!("note restore stopped by session shutdown");
                     return;
-                }
+                };
                 match live_visible_note(&app, note.id) {
                     LiveVisibility::Visible(fresh) => Some(fresh),
                     LiveVisibility::NotVisible => None,
@@ -1143,8 +1196,8 @@ impl RestoreQueue {
         true
     }
 
-    fn gate(&mut self, now: Instant, capacity: usize, transitioning: bool) -> RestoreGate {
-        if transitioning { return RestoreGate::Cancelled; }
+    fn gate(&mut self, now: Instant, capacity: usize, stopped: bool) -> RestoreGate {
+        if stopped { return RestoreGate::Cancelled; }
         self.pending.retain(|pending| {
             let slot = SURFACES.lock().unwrap_or_else(|e| e.into_inner()).get(&pending.label).cloned();
             let reason = match slot {
@@ -1175,7 +1228,7 @@ impl RestoreQueue {
         #[cfg(feature = "native-validation")]
         let mut announced = false;
         loop {
-            let gate = self.gate(Instant::now(), capacity, crate::lifecycle::is_transitioning());
+            let gate = self.gate(Instant::now(), capacity, restore_stopped());
             match gate {
                 RestoreGate::Available => {
                     #[cfg(feature = "native-validation")]
@@ -1186,9 +1239,9 @@ impl RestoreQueue {
                 }
                 RestoreGate::Cancelled => {
                     self.failed = true;
-                    log::info!("note restore stopped by a storage transition");
+                    log::info!("note restore stopped by session shutdown");
                     #[cfg(feature = "native-validation")]
-                    crate::validation::record("restore_cancelled", serde_json::json!({ "reason": "storage_transition", "inFlight": self.pending.len() }));
+                    crate::validation::record("restore_cancelled", serde_json::json!({ "reason": "session_shutdown", "inFlight": self.pending.len() }));
                     return false;
                 }
                 RestoreGate::TimedOut => {
@@ -1509,14 +1562,15 @@ fn attach_events(app: &AppHandle, w: &WebviewWindow, id: i64, slot: Arc<SurfaceS
         WindowEvent::CloseRequested { api, .. } => {
             api.prevent_close();
             match crate::session::classify_note_close(&window) {
-                crate::session::CloseDisposition::HideAndPersist => {
-                    // Interactive Alt+F4 / SC_CLOSE hides the note after its edits are saved.
-                    request_close(&app, id);
+                crate::session::CloseIgnoreReason::Interactive => {
+                    log::info!(
+                        "ignoring Alt+F4 / system close on note-{id}; use the hide button to hide notes"
+                    );
                 }
-                crate::session::CloseDisposition::IgnoreShutdown => {
+                crate::session::CloseIgnoreReason::Shutdown => {
                     log::info!("ignoring close request for note-{id} during OS session shutdown");
                 }
-                crate::session::CloseDisposition::IgnoreExternal => {
+                crate::session::CloseIgnoreReason::External => {
                     log::info!("ignoring external WM_CLOSE for note-{id}; preserving open state");
                 }
             }
@@ -1527,18 +1581,6 @@ fn attach_events(app: &AppHandle, w: &WebviewWindow, id: i64, slot: Arc<SurfaceS
             crate::note_panel::close_for(&app, id);
         }
         _ => {}
-    });
-}
-
-/// Timeout/failure cancels closing; it never destroys an unacknowledged editor.
-fn request_close(app: &AppHandle, id: i64) {
-    let app = app.clone();
-    tauri::async_runtime::spawn(async move {
-        if crate::session::is_shutting_down() {
-            log::info!("note-{id} close cancelled because session shutdown began");
-            return;
-        }
-        if let Err(e) = crate::lifecycle::hide(&app, id).await { log::warn!("note close cancelled: {e}"); }
     });
 }
 
@@ -1727,13 +1769,15 @@ pub fn hide(app: &AppHandle, id: i64) -> AppResult<()> {
         return Ok(());
     }
     notes::set_visible(&*app.state::<AppState>().pool.get()?, id, false)?;
+    // A hidden note stays hidden at the next launch, so its log line explains a "missing" note.
+    log::info!("note-{id} saved as hidden");
     close_window(app, id)?;
     let _ = app.emit("note://changed", serde_json::json!({ "id": id }));
     Ok(())
 }
 
-/// Shows a hidden note, or turns a desktop-pinned note back into an ordinary window
-/// (library "바탕화면에 표시" / "꺼내기").
+/// Shows a hidden note where it was placed before, or turns a pinned note that is already on the
+/// desktop into an ordinary window (library "바탕화면에 표시" / "꺼내기").
 pub fn show(app: &AppHandle, id: i64) -> AppResult<()> {
     show_with_focus(app, id, true)
 }
@@ -1752,17 +1796,23 @@ fn show_checked(app: &AppHandle, id: i64, focus: bool, active_only: bool) -> App
     crate::lifecycle::ensure_available()?;
     let conn = app.state::<AppState>().pool.get()?;
     if active_only && notes::active_identity(&conn, id)?.is_none() { return Err(db_err(crate::i18n::t("err.noteNotFound"))); }
+    let take_out = !active_only && notes::visible_window(&conn, id)?.is_some_and(|note| note.desk);
     notes::restore(&conn, id)?;
     notes::set_visible(&conn, id, true)?;
+    if take_out {
+        notes::set_desk(&conn, id, false)?;
+    }
     notes::raise(&conn, id)?;
     let note = notes::active_window(&conn, id)?.ok_or_else(|| db_err("note not found"))?;
     drop(conn);
-    // `set_visible` cleared the pin; an open pinned window follows.
-    crate::desk::apply(app, id, false)?;
+    if take_out {
+        crate::desk::apply(app, id, false)?;
+    }
     if ALL_HIDDEN.load(Ordering::Relaxed) {
         set_all_hidden(app, false)?;
     }
-    open_window(app, &note, focus)?;
+    // A pinned note opens behind other windows, so it must not take the typing focus there.
+    open_window(app, &note, focus && !note.desk)?;
     let _ = app.emit("note://changed", serde_json::json!({ "id": id }));
     Ok(())
 }
@@ -2080,6 +2130,7 @@ fn clipboard_images() -> AppResult<(Vec<ClipboardImage>, bool)> {
 #[cfg(test)]
 mod appearance_tests {
     use super::*;
+    use std::sync::atomic::AtomicUsize;
     use crate::db::{migrations, settings};
     use r2d2_sqlite::rusqlite::Connection;
 
@@ -2231,16 +2282,42 @@ mod appearance_tests {
     }
 
     #[test]
-    fn restore_cancels_on_transition_and_ready_wins_over_expired_deadline() {
+    fn restore_cancels_on_shutdown_and_ready_wins_over_expired_deadline() {
         let now = Instant::now();
-        let (pending, slot) = restore_pending("test-restore-bound-transition", 1, now - RESTORE_READY_TIMEOUT);
+        let (pending, slot) = restore_pending("test-restore-bound-shutdown", 1, now - RESTORE_READY_TIMEOUT);
         let mut queue = RestoreQueue { requested: true, bounded: true, failed: false, pending: vec![pending] };
         assert_eq!(queue.gate(now, RESTORE_CONCURRENCY, true), RestoreGate::Cancelled);
         assert_eq!(queue.pending.len(), 1);
         slot.presentation.lock().unwrap().ready = true;
         assert_eq!(queue.gate(now, 1, false), RestoreGate::Available, "a completed surface is not a timeout");
         assert!(queue.pending.is_empty());
-        forget_surface("test-restore-bound-transition", &slot);
+        forget_surface("test-restore-bound-shutdown", &slot);
+    }
+
+    #[test]
+    fn restore_waits_out_a_storage_transition_instead_of_abandoning_remaining_notes() {
+        let transition = std::sync::Arc::new(AtomicBool::new(true));
+        let flag = transition.clone();
+        let closing = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(60));
+            // The transition itself needs the storage lock: the waiter must not hold it.
+            let _storage = crate::storage::lock();
+            flag.store(false, Ordering::SeqCst);
+        });
+        let storage = settle(|| false, || transition.load(Ordering::SeqCst));
+        assert!(storage.is_some(), "closing one note must not stop the remaining notes from opening");
+        assert!(!transition.load(Ordering::SeqCst), "nothing may be opened while the transition is running");
+        drop(storage);
+        closing.join().unwrap();
+    }
+
+    #[test]
+    fn restore_stops_waiting_when_the_session_ends_during_a_transition() {
+        let checks = AtomicUsize::new(0);
+        let stopped = || checks.fetch_add(1, Ordering::SeqCst) >= 2;
+        assert!(settle(stopped, || true).is_none());
+        assert_eq!(checks.load(Ordering::SeqCst), 3, "a transition alone must not end the wait");
+        assert!(settle(|| true, || false).is_none());
     }
 
     #[cfg(feature = "native-validation")]
@@ -2506,6 +2583,30 @@ mod appearance_tests {
     }
 
     #[test]
+    fn native_window_lookups_run_with_presentation_unlocked() {
+        // A lookup from a worker thread waits for the UI thread, which may itself be waiting
+        // for `presentation`; holding the lock here would freeze the whole app.
+        let slot = SurfaceSlot::new(
+            1,
+            1,
+            Presentation { desired_visible: true, prepared: true, ready: true, shown: true, ..Default::default() },
+        );
+        let unlocked = || slot.presentation.try_lock().is_ok();
+
+        let snapshot = slot.snapshot(unlocked, unlocked);
+        assert!(snapshot.hwnd_valid, "HWND validity is looked up without the lock");
+        assert!(snapshot.native_visible, "native visibility is looked up without the lock");
+        assert!(snapshot.desired_visible && snapshot.prepared && snapshot.ready && snapshot.shown);
+        assert!(!slot.is_unshown(unlocked), "the watchdog looks up visibility without the lock");
+
+        assert!(slot.is_unshown(|| false), "a note Windows reports as hidden still needs presenting");
+        slot.presentation.lock().unwrap().shown = false;
+        assert!(slot.is_unshown(|| true), "a note that was never presented still needs presenting");
+        slot.presentation.lock().unwrap().desired_visible = false;
+        assert!(!slot.is_unshown(|| false), "a closed note is left alone");
+    }
+
+    #[test]
     fn restore_coordinator_defers_reconcile_while_restoring_and_drains_once_on_finish() {
         let coord = ReconcileCoordinator::new();
         assert_eq!(coord.request_reconcile(), ReconcileAttempt::RunNow);
@@ -2539,7 +2640,7 @@ mod appearance_tests {
 
         assert!(should_keep_opened_window(false, true));
         assert!(!should_keep_opened_window(false, false), "window hidden/trashed mid-open must be destroyed");
-        assert!(!should_keep_opened_window(true, true), "window opened during shutdown/transition must be destroyed");
+        assert!(!should_keep_opened_window(true, true), "window opened during shutdown must be destroyed");
     }
 
     #[test]

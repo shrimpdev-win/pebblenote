@@ -6,6 +6,7 @@ import { Color, FontFamily, FontSize, TextStyle } from "@tiptap/extension-text-s
 import { Markdown } from "@tiptap/markdown";
 import { Plugin, PluginKey } from "@tiptap/pm/state";
 import type { Node as PMNode } from "@tiptap/pm/model";
+import type { EditorView } from "@tiptap/pm/view";
 import StarterKit from "@tiptap/starter-kit";
 import { t } from "../i18n";
 
@@ -107,6 +108,22 @@ export const extensions = [
   BlockRemoteImages,
   Markdown,
 ];
+
+/** Ticks or unticks the task a checkbox belongs to while the text itself is not editable.
+ *  TipTap has already put the box back by the time the event gets here, so what counts is the
+ *  document. Returns false when the box belongs to no task. */
+export function toggleTask(view: EditorView, box: HTMLElement): boolean {
+  const item = box.closest("li");
+  if (!item || !view.dom.contains(item)) return false;
+  const inside = view.state.doc.resolve(view.posAtDOM(item, 0));
+  for (let depth = inside.depth; depth > 0; depth--) {
+    const node = inside.node(depth);
+    if (node.type.name !== "taskItem") continue;
+    view.dispatch(view.state.tr.setNodeMarkup(inside.before(depth), undefined, { ...node.attrs, checked: !node.attrs.checked }));
+    return true;
+  }
+  return false;
+}
 
 /** Plain-text clipboard content that is most likely Markdown (pasted as formatted content). */
 export function looksLikeMarkdown(text: string): boolean {

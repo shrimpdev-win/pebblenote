@@ -221,6 +221,8 @@ test("More holds the fine-tuning controls, and each one sends its own change", a
   await expect(toggle(page, "Pick several and use one at random")).toHaveCount(0);
 
   await button(page, "Apply this background to all notes").click();
+  await page.getByRole("alertdialog", { name: "Apply this background to all notes", exact: true })
+    .getByRole("button", { name: "Apply", exact: true }).click();
   await expect(page.getByRole("status")).toHaveText("Applied background to 1 note.");
   expect(await calls(page, "notes_apply_background_all")).toEqual([{ background: { hash: a, tint: 40, blur: true, pos: 100 }, choices: [a] }]);
 

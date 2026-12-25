@@ -250,7 +250,7 @@ test("background settings have their own section and candidate defaults leave ex
   await expect(page.getByRole("group", { name: "Note background images", exact: true })).toHaveCount(0);
 });
 
-test("setting a note as the default uses its applied candidates rather than an unapplied gallery draft", async ({ page }) => {
+test("setting a note as the default uses its applied candidates rather than an unapplied gallery draft", async ({ page }, testInfo) => {
   await routeImages(page);
   await page.setViewportSize({ width: 332, height: 720 });
   await openApp(page, "notepanel-1", { note: { bgHash: hash, bgChoices: [hash] }, settings: { noteBackgrounds: [hash, otherHash] } });
@@ -262,8 +262,28 @@ test("setting a note as the default uses its applied candidates rather than an u
   expect(await page.evaluate(() => (window as any).__mock.settings.defaultNoteBgChoices)).toEqual([hash]);
   expect(await page.evaluate(() => (window as any).__mock.settings.defaultNoteBg.hash)).toBe(hash);
   expect((await savedNote(page)).bgChoices).toEqual([hash]);
-  await page.getByRole("button", { name: "Apply this background to all notes", exact: true }).click();
+  const applyAll = page.getByRole("button", { name: "Apply this background to all notes", exact: true });
+  const confirm = page.getByRole("alertdialog", { name: "Apply this background to all notes", exact: true });
+  const applied = () => page.evaluate(() => (window as any).__mock.calls.filter((call: any) => call.cmd === "notes_apply_background_all").length);
+  await applyAll.click();
+  await expect(confirm).toContainText("1 note will change. This cannot be undone.");
+  await expect(confirm).toContainText("New notes will also start with this background.");
+  await confirm.getByRole("button", { name: "Cancel", exact: true }).click();
+  await expect(confirm).toHaveCount(0);
+  await expect(applyAll).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect(confirm.getByRole("button", { name: "Cancel", exact: true })).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(confirm).toHaveCount(0);
+  await expect(applyAll).toBeFocused();
+  expect(await page.evaluate(() => (window as any).__mock.panelOpen)).toBe(true);
+  expect(await applied()).toBe(0);
+  await applyAll.click();
+  await page.screenshot({ path: testInfo.outputPath("apply-all-confirm.png") });
+  await confirm.getByRole("button", { name: "Apply", exact: true }).click();
   await expect(page.getByRole("status")).toContainText("Applied background to 1 note.");
+  await expect(applyAll).toBeFocused();
+  expect(await applied()).toBe(1);
   expect(await page.evaluate(() => (window as any).__mock.calls.filter((call: any) => call.cmd === "notes_apply_background_all").at(-1).args.choices)).toEqual([hash]);
 });
 
@@ -447,9 +467,10 @@ test("per-note transparency preserves content and image choice and supports keyb
   await openApp(page, "note-1", { settings: { defaultNoteTransparent: true }, note: { bgHash: hash, bgTransparent: false } });
   const hide = page.getByRole("button", { name: "Hide (you can reopen it from the library)", exact: true });
   const bar = hide.locator("xpath=..");
+  // Height is left out: the formatting toolbar takes the lower end of the text area while it shows.
   const geometry = () => page.locator(".tiptap").evaluate((editor) => {
     const body = editor.parentElement!.getBoundingClientRect();
-    return { x: body.x, y: body.y, width: body.width, height: body.height };
+    return { x: body.x, y: body.y, width: body.width };
   });
   const initialBar = await bar.boundingBox();
   const initialBody = await geometry();

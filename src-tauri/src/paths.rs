@@ -325,7 +325,7 @@ mod tests {
                 "contentMd": row.get::<_, String>(16)?, "bgHash": row.get::<_, Option<String>>(17)?,
                 "bgTint": row.get::<_, u8>(18)?, "bgBlur": row.get::<_, bool>(19)?,
                 "bgPos": row.get::<_, u8>(20)?, "bgTransparent": false, "images": [hashes[0].clone()],
-                "bgChoices": [hashes[1].clone()], "bgOpacity": 100, "desk": false, "bgLocked": false
+                "bgChoices": [hashes[1].clone()], "bgOpacity": 100, "desk": false, "bgLocked": false, "editLocked": false
             }))).unwrap();
         let before_clip = serde_json::to_value(clips::get(&source, 91).unwrap().unwrap()).unwrap();
         let settings = |conn: &Connection| -> Vec<(String, String)> {

@@ -1,6 +1,6 @@
 import { expect, test, type Page } from "@playwright/test";
 import { writeFile } from "node:fs/promises";
-import { openApp } from "./mock";
+import { openApp, patchNote } from "./mock";
 
 async function observeEditor(page: Page) {
   await page.locator(".tiptap").focus();
@@ -151,4 +151,68 @@ test("editing a recovered long note preserves the scrolled caret and recovery no
     expect.soft(sample.ipc.note_draft_get, sample.phase).toBe(initial.ipc.note_draft_get);
     expect.soft(sample.ipc.note_surface_ready, sample.phase).toBe(initial.ipc.note_surface_ready);
   }
+});
+
+const storedDoc = (text: string) => JSON.stringify({ type: "doc", content: [{ type: "paragraph", content: [{ type: "text", text }] }] });
+const storedNote = { title: "Old title", doc: storedDoc("Stored body"), contentText: "Stored body", contentMd: "Stored body" };
+const titleField = (page: Page) => page.getByRole("textbox", { name: "Title", exact: true });
+const stored = (page: Page) => page.evaluate(() => { const { title, contentText } = (window as any).__mock.note; return { title, contentText }; });
+const callCount = (page: Page, cmd: string) => page.evaluate((cmd) => (window as any).__mock.calls.filter((call: any) => call.cmd === cmd).length, cmd);
+
+test("undo right after opening a note leaves its stored body alone", async ({ page }) => {
+  await openApp(page, "note-1", { note: storedNote });
+  const editor = page.locator(".tiptap");
+  await expect(editor).toHaveText("Stored body");
+  await editor.click();
+  await page.keyboard.press("Control+z");
+  await page.waitForTimeout(900);
+  await expect(editor).toHaveText("Stored body");
+  expect(await callCount(page, "note_save")).toBe(0);
+
+  // The user's own typing can still be undone, down to the stored body and no further.
+  await page.keyboard.press("Control+End");
+  await page.keyboard.type(" more");
+  await expect(editor).toHaveText("Stored body more");
+  for (let i = 0; i < 4; i++) await page.keyboard.press("Control+z");
+  await expect(editor).toHaveText("Stored body");
+  await page.waitForTimeout(900);
+  expect((await stored(page)).contentText).toBe("Stored body");
+});
+
+test("a rename from the library survives a body save that was already under way", async ({ page }) => {
+  await openApp(page, "note-1", { note: storedNote, save: "hold", emitNoteSaveEvents: true });
+  await page.locator(".tiptap").click();
+  await page.keyboard.press("Control+End");
+  await page.keyboard.type("!");
+  await expect.poll(() => page.evaluate(() => (window as any).__mock.pendingSaves.length)).toBe(1);
+  await patchNote(page, { title: "Renamed" });
+  await expect(titleField(page)).toHaveValue("Renamed");
+  await page.evaluate(() => (window as any).__mock.releaseSaves());
+  await expect.poll(() => stored(page)).toEqual({ title: "Renamed", contentText: "Stored body!" });
+  await page.keyboard.type("?");
+  await expect.poll(() => stored(page)).toEqual({ title: "Renamed", contentText: "Stored body!?" });
+  await expect(titleField(page)).toHaveValue("Renamed");
+});
+
+test("a rename from the library is taken over while the title field is focused but unedited", async ({ page }) => {
+  await openApp(page, "note-1", { note: storedNote });
+  await titleField(page).click();
+  await patchNote(page, { title: "Renamed" });
+  await expect(titleField(page)).toHaveValue("Renamed");
+  await page.locator(".tiptap").click();
+  await page.keyboard.press("Control+End");
+  await page.keyboard.type("!");
+  await expect.poll(() => stored(page)).toEqual({ title: "Renamed", contentText: "Stored body!" });
+});
+
+test("a title being typed in the note wins over a rename from the library", async ({ page }) => {
+  await openApp(page, "note-1", { note: storedNote, save: "hold", emitNoteSaveEvents: true });
+  await titleField(page).fill("Typed here ");
+  await expect.poll(() => page.evaluate(() => (window as any).__mock.pendingSaves.length)).toBe(1);
+  await patchNote(page, { title: "Renamed" });
+  await page.waitForTimeout(200);
+  await expect(titleField(page)).toHaveValue("Typed here ");
+  await page.evaluate(() => (window as any).__mock.releaseSaves());
+  await expect.poll(async () => (await stored(page)).title.trim()).toBe("Typed here");
+  await expect(titleField(page)).toHaveValue("Typed here ");
 });

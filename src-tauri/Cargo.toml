@@ -1,6 +1,6 @@
 [package]
 name = "pebblenote"
-version = "0.3.2"
+version = "0.4.0"
 description = "Clipboard history and desktop sticky notes"
 authors = ["shrimpdev"]
 license = "GPL-3.0-only"

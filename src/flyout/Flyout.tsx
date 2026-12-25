@@ -32,6 +32,8 @@ const IMAGE_HOVER_MS = 225;
 /** Allow enough time to read the manual-paste instructions. */
 const FALLBACK_TOAST_MS = 2600;
 const EMPTY_CLIPS: Clip[] = [];
+/** Tells a deleted row from a later one: SQLite gives the highest deleted id to the next new clip. */
+const rowKey = (clip: Clip) => `${clip.id}:${clip.createdAt}`;
 const RESIZE_DIRECTIONS = ["North", "NorthEast", "East", "SouthEast", "South", "SouthWest", "West", "NorthWest"] as const;
 const emptyPinnedFilters = (): Record<Tab, boolean> => ({ all: false, text: false, image: false, link: false });
 
@@ -78,25 +80,25 @@ export default function Flyout() {
     nativeVisible,
   );
   // Clips deleted within the last few seconds stay in the database until the undo window ends.
-  const [pendingDelete, setPendingDelete] = useState<{ ids: number[]; timer: number } | null>(null);
+  const [pendingDelete, setPendingDelete] = useState<{ ids: number[]; keys: string[]; timer: number } | null>(null);
   const pendingDeleteRef = useRef(pendingDelete);
   pendingDeleteRef.current = pendingDelete;
-  // Keep a deleted row hidden until both the write and the refreshed list agree.
+  // Keep a deleted row (by `rowKey`) hidden until both the write and the refreshed list agree.
   // Clearing the undo state alone used to bring the row back during slow IPC.
-  const [deletions, setDeletions] = useState<ReadonlyMap<number, boolean>>(() => new Map());
+  const [deletions, setDeletions] = useState<ReadonlyMap<string, boolean>>(() => new Map());
   useEffect(() => {
     if (list.loading || list.error || deletions.size === 0) return;
-    const visibleIds = new Set(list.items.map((item) => item.id));
+    const visibleKeys = new Set(list.items.map(rowKey));
     setDeletions((previous) => {
       const next = new Map(previous);
-      for (const [id, committed] of next) if (committed && !visibleIds.has(id)) next.delete(id);
+      for (const [key, committed] of next) if (committed && !visibleKeys.has(key)) next.delete(key);
       return next.size === previous.size ? previous : next;
     });
   }, [list.items, list.loading, list.error, deletions]);
   // Rows of a new search scope only: old results are never actionable under new input.
   const items = useMemo(
     () => pendingDelete || deletions.size
-      ? list.items.filter((item) => !pendingDelete?.ids.includes(item.id) && !deletions.has(item.id))
+      ? list.items.filter((item) => !pendingDelete?.keys.includes(rowKey(item)) && !deletions.has(rowKey(item)))
       : list.items,
     [list.items, pendingDelete, deletions],
   );
@@ -543,39 +545,42 @@ export default function Flyout() {
     pendingDeleteRef.current = null;
     setDeletions((previous) => {
       const next = new Map(previous);
-      pending.ids.forEach((id) => next.set(id, false));
+      pending.keys.forEach((key) => next.set(key, false));
       return next;
     });
     setPendingDelete(null);
     api.clipDelete(pending.ids).then(() => {
       setDeletions((previous) => {
         const next = new Map(previous);
-        pending.ids.forEach((id) => next.set(id, true));
+        pending.keys.forEach((key) => next.set(key, true));
         return next;
       });
     }).catch((e) => {
       setDeletions((previous) => {
         const next = new Map(previous);
-        pending.ids.forEach((id) => next.delete(id));
+        pending.keys.forEach((key) => next.delete(key));
         return next;
       });
       showToast(errorText(e), ERROR_TOAST_MS);
     });
   }, [showToast]);
 
-  const removeIds = useCallback((ids: number[]) => {
-    if (!ids.length) return;
+  const removeClips = useCallback((clips: Clip[]) => {
+    if (!clips.length) return;
     commitDelete();
     // The clip disappears at once but is deleted only after the undo window; if the app quits
     // first, it simply stays (the safe direction).
-    const pending = { ids, timer: window.setTimeout(() => commitDelete(), UNDO_MS) };
+    const pending = {
+      ids: clips.map((clip) => clip.id), keys: clips.map(rowKey),
+      timer: window.setTimeout(() => commitDelete(), UNDO_MS),
+    };
     pendingDeleteRef.current = pending;
     setPendingDelete(pending);
     setToast(null);
   }, [commitDelete]);
 
-  const remove = useCallback((clip: Clip | undefined) => { if (clip) removeIds([clip.id]); }, [removeIds]);
-  const removeSelection = () => { removeIds([...selection.ids]); selection.clear(); };
+  const remove = useCallback((clip: Clip | undefined) => { if (clip) removeClips([clip]); }, [removeClips]);
+  const removeSelection = () => { removeClips(items.filter((item) => selection.ids.has(item.id))); selection.clear(); };
   const pinSelection = async (pinned: boolean) => {
     if (bulkRunning.current || !selection.ids.size) return;
     bulkRunning.current = true;

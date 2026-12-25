@@ -72,6 +72,9 @@ pub fn create(app: &AppHandle) -> tauri::Result<()> {
         .shadow(false)
         .resizable(true)
         .maximizable(false)
+        // There is no taskbar button to restore it from, so Win+Down and Win+M must not
+        // minimize it.
+        .minimizable(false)
         .always_on_top(pinned)
         .skip_taskbar(true)
         .visible(false)
@@ -257,16 +260,17 @@ pub fn hide(app: &AppHandle) {
 
 pub fn toggle(app: &AppHandle) {
     let Some(w) = window(app) else { return };
-    if w.is_visible().unwrap_or(false) {
-        // Visible but behind another window: bring it forward instead of closing it.
-        if is_foreground(&w) {
-            hide_window(&w);
-        } else {
-            show(app);
-        }
+    if toggle_hides(w.is_visible().unwrap_or(false), w.is_minimized().unwrap_or(false), is_foreground(&w)) {
+        hide_window(&w);
     } else {
         show(app);
     }
+}
+
+/// Only a flyout the user can see in front is closed. One behind another window comes
+/// forward, and a minimized one, which Windows still reports as visible, is restored.
+fn toggle_hides(visible: bool, minimized: bool, foreground: bool) -> bool {
+    visible && !minimized && foreground
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -402,6 +406,14 @@ pub fn show(app: &AppHandle) {
     let already_visible = w.is_visible().unwrap_or(false);
     remember_target(app);
 
+    // Neither show nor set_focus restores a minimized window. Restore it before placement,
+    // which has no usable size until then, and after remember_target, since it activates.
+    if w.is_minimized().unwrap_or(false)
+        && let Err(error) = w.unminimize()
+    {
+        log::warn!("restore minimized flyout: {error}");
+    }
+
     // Also repair a visible window after a monitor/work-area change, without resetting
     // its list state or replacing the user's current runtime size with an older DB value.
     if let Err(error) = constrain_window(app, &w, false) {
@@ -518,6 +530,15 @@ pub fn paste_into_previous(app: &AppHandle) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn toggle_closes_only_a_flyout_that_is_actually_in_front() {
+        assert!(toggle_hides(true, false, true));
+        assert!(!toggle_hides(true, false, false), "behind another window: bring forward");
+        assert!(!toggle_hides(true, true, false), "minimized: restore");
+        assert!(!toggle_hides(true, true, true), "minimized but still foreground: restore");
+        assert!(!toggle_hides(false, false, false), "hidden: show");
+    }
 
     #[test]
     fn logical_resize_rejects_minimized_zero_and_invalid_scale() {

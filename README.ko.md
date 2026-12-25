@@ -10,7 +10,7 @@ Windows용 클립보드 기록 + 바탕화면 메모. 모든 자료는 내 PC에
 
 [![Checks](https://github.com/shrimpdev-win/pebblenote/actions/workflows/check.yml/badge.svg)](https://github.com/shrimpdev-win/pebblenote/actions/workflows/check.yml)
 [![License: GPL-3.0-only](https://img.shields.io/badge/License-GPL--3.0--only-blue.svg)](LICENSE)
-[![Version 0.3.2](https://img.shields.io/badge/version-0.3.2-blue.svg)](https://shrimpdev.win/ko/programs/pebblenote/)
+[![Version 0.4.0](https://img.shields.io/badge/version-0.4.0-blue.svg)](https://shrimpdev.win/ko/programs/pebblenote/)
 ![Stack](https://img.shields.io/badge/stack-Tauri%202%20%C2%B7%20React%2019%20%C2%B7%20Rust-orange.svg)
 ![Platform](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011%20x64-lightgrey.svg)
 
@@ -53,7 +53,7 @@ Windows용 클립보드 기록 + 바탕화면 메모. 모든 자료는 내 PC에
 - **요구 사항**: Windows 10 또는 11(x64), Microsoft Edge WebView2 런타임. 런타임이 없으면 설치 중에 내려받습니다.
 - **코드 서명 전입니다**: Windows SmartScreen 경고가 나오면 **추가 정보 > 실행**을 누르세요.
 - **업데이트**: 자동 업데이트는 없습니다. 새 설치 파일을 그대로 실행하면 자료를 유지한 채 업데이트됩니다.
-- **되돌리기**: 0.3.0으로 연 자료는 0.2.0 이하 버전이 열지 못합니다. 되돌릴 수도 있다면 먼저 내보내기(설정 > 백업·데이터)로 사본을 만들어 두세요.
+- **되돌리기**: 0.4.0으로 연 자료는 0.3.2 이하 버전이 열지 못합니다. 되돌릴 수도 있다면 먼저 내보내기(설정 > 백업·데이터)로 사본을 만들어 두세요.
 
 ## 처음 실행
 

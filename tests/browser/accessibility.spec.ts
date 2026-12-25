@@ -28,9 +28,9 @@ test("note icons expose names and selected states in the Chromium accessibility 
   const settingsName = "Settings for this note (colour, background, placement)";
   expect(names).toEqual(expect.arrayContaining([settingsName, "Hide (you can reopen it from the library)", "Bold (Ctrl+B)", "Italic (Ctrl+I)", "Underline (Ctrl+U)", "Strikethrough (Ctrl+Shift+X)", "Checklist (Ctrl+Shift+9)"]));
   expect(names.filter((name) => ["✕", "B", "⋯", "Settings", "On top"].includes(name))).toEqual([]);
-  // The bar has exactly three controls; the "On top" chip is a label, not one of them.
+  // The bar has exactly four controls; the "On top" chip is a label, not one of them.
   expect(await page.locator("[data-note-surface] > [data-tauri-drag-region]").getByRole("button").evaluateAll((buttons) => buttons.map((button) => button.getAttribute("aria-label"))))
-    .toEqual(["Open the note library (all notes, hidden notes)", settingsName, "Hide (you can reopen it from the library)"]);
+    .toEqual(["Lock editing", "Open the note library (all notes, hidden notes)", settingsName, "Hide (you can reopen it from the library)"]);
   expect(initial.find((node) => node.name === settingsName)?.properties).toEqual(state("expanded", false));
   await noteSettingsButton(page).press("Space");
   await expect(noteSettingsButton(page)).toHaveAttribute("aria-expanded", "true");

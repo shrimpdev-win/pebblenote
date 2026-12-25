@@ -34,6 +34,9 @@ export const noteSettingsButton = (page: Page) =>
 /** The note header's button that opens the note library (English). Not drawn on the narrowest notes. */
 export const noteLibraryButton = (page: Page) =>
   page.getByRole("button", { name: "Open the note library (all notes, hidden notes)", exact: true });
+/** The padlock that turns the edit lock of a note on. */
+export const noteLockButton = (page: Page) =>
+  page.getByRole("button", { name: "Lock editing", exact: true });
 
 /** The settings popup (`notepanel-1`): opens its "More" fold; no-op when it is already open. */
 export async function openPanelMore(page: Page) {
@@ -398,7 +401,7 @@ export async function openApp(page: Page, label: "flyout" | "settings" | "librar
         if (cmd === "note_save") {
           if (mock.save === "fail") throw new Error("injected_disk_error");
           if (mock.save === "hold") await new Promise<void>((resolve) => mock.pendingSaves.push(resolve));
-          Object.assign(note, { title: args.title, doc: args.doc, contentText: args.contentText, contentMd: args.contentMd, updatedAt: Date.now() });
+          Object.assign(note, { title: args.titleEdited === false ? note.title : args.title, doc: args.doc, contentText: args.contentText, contentMd: args.contentMd, updatedAt: Date.now() });
           const draft = mock.nativeDraft?.draft;
           if (draft && draft.title === args.title && draft.doc === args.doc && draft.text === args.contentText && draft.markdown === args.contentMd && JSON.stringify([...draft.blobs].sort()) === JSON.stringify([...args.blobHashes].sort())) {
             mock.localAfter = draft.at;
@@ -414,7 +417,9 @@ export async function openApp(page: Page, label: "flyout" | "settings" | "librar
         if (cmd === "blob_put") {
           if (mock.upload === "fail") throw new Error("injected_image_error");
           if (mock.upload === "hold") await new Promise<void>((resolve) => mock.pendingUploads.push(resolve));
-          return { hash: "a".repeat(64), url: `http://mmblob.localhost/orig/${"a".repeat(64)}` };
+          // Named after the first byte (1 = a, 2 = b), so a test can tell its images apart.
+          const hash = String.fromCharCode(96 + args[0]).repeat(64);
+          return { hash, url: `http://mmblob.localhost/orig/${hash}` };
         }
         if (cmd === "note_hide" || cmd === "note_delete") {
           // The popup has no editor to flush; the note window answers that in the app.
@@ -447,7 +452,7 @@ export async function openApp(page: Page, label: "flyout" | "settings" | "librar
   if (label === "note-1") {
     await expect(page.locator(".tiptap")).toBeVisible();
     if (options.waitForNoteReady !== false && options.draftRead !== "fail" && !options.holdNoteReads) {
-      await expect(page.locator(".tiptap")).toHaveAttribute("contenteditable", "true");
+      await expect(page.locator(".tiptap")).toHaveAttribute("contenteditable", options.note?.editLocked ? "false" : "true");
     }
   }
   if (label === "notepanel-1") await expect(page.locator("[data-note-panel] h1")).toBeVisible();

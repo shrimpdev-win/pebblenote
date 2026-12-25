@@ -497,7 +497,7 @@ async function tenNoteFlush() {
   const restart = await restartChecks(expectedAfter);
   report.scenarios.push({ name: 'ten-restored-hidden-editors-flush-on-normal-quit', status: 'passed', beforeStatus, hidden, hiddenTrace, pending, saved, initialExitCode: directChild.exitCode, restart });
 }
-async function transitionCancellation() {
+async function transitionPause() {
   await app.start(); attached = true;
   const initialTrace = await app.control('trace');
   assert(!initialTrace.some((e) => e.event === 'restore_complete'), 'not_exercised: restoration finished before attachment');
@@ -513,15 +513,15 @@ async function transitionCancellation() {
     'not_exercised: restoration finished before transition trigger');
   const quitRequestedAt = Date.now();
   await app.control('quit');
-  const cancelledTrace = await until(async () => {
-    const trace = await app.control('trace'); return trace.some((e) => e.event === 'restore_cancelled') ? trace : null;
-  }, 'startup queue reports transition cancellation', 5000);
+  const pausedTrace = await until(async () => {
+    const trace = await app.control('trace'); return trace.some((e) => e.event === 'restore_paused') ? trace : null;
+  }, 'startup queue reports waiting for the transition', 5000);
   assert(app.alive(), 'Held dirty editor keeps transition observable');
   await sleep(120);
   const finalTrace = await app.control('trace');
   const concurrencyCheck = checkRestoreConcurrency(finalTrace, expected);
-  const cancellationIndex = finalTrace.findIndex((e) => e.event === 'restore_cancelled');
-  assert(!finalTrace.slice(cancellationIndex + 1).some((e) => e.event === 'restore_create_begin'), 'Queue creates nothing after cancellation');
+  const pauseIndex = finalTrace.findIndex((e) => e.event === 'restore_paused');
+  assert(!finalTrace.slice(pauseIndex + 1).some((e) => e.event === 'restore_create_begin'), 'Queue creates nothing while the quit transition is pending');
   assert(!finalTrace.some((e) => ['restore_candidate_timeout', 'restore_candidate_fallback'].includes(e.event)));
   const pending = await events(edited.page);
   await releaseSaves(edited.page); heldPages = [];
@@ -537,15 +537,15 @@ async function transitionCancellation() {
     assert.equal(actual.title, wanted.title); assert.equal(actual.content_text, wanted.content_text); assert.equal(actual.visible, 1);
   }
   const restart = await restartChecks(expectedAfter);
-  report.scenarios.push({ name: 'quit-transition-cancels-pending-startup-restoration', status: 'passed', noteId: note.id, checkpoint: edited.checkpoint,
-    initialTrace, beforeQuit, quitRequestedAt, cancelledTrace, finalTrace, concurrencyCheck, pending, saved, initialExitCode, restart });
+  report.scenarios.push({ name: 'quit-transition-holds-pending-startup-restoration', status: 'passed', noteId: note.id, checkpoint: edited.checkpoint,
+    initialTrace, beforeQuit, quitRequestedAt, pausedTrace, finalTrace, concurrencyCheck, pending, saved, initialExitCode, restart });
 }
 try {
   await app.verifyConfiguration(); report.databaseBefore = await app.databaseHealth();
   assert(await endpointClosed(), 'Owned CDP port must be free before launch');
   await persist();
   if (config.mode === 'order-flush') { await passiveStartup(); await tenNoteFlush(); }
-  else await transitionCancellation();
+  else await transitionPause();
   const ownedPids = [...new Set([report.rawLaunch?.pid, ...report.launches.map((launch) => launch.pid)].filter(Boolean))];
   assert.equal(report.environmentChecks.length, ownedPids.length, 'Every owned app launch must record its actual environment contract');
   for (const pid of ownedPids) {

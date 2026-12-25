@@ -21,6 +21,8 @@ for (const sample of cases) test(`${sample.name}: formatting targets preserve ed
   const controls = page.getByRole("button", { name: "Bold (Ctrl+B)", exact: true }).locator("..");
   const buttons = controls.locator(":scope > button");
   await expect(buttons).toHaveCount(9);
+  // The toolbar takes room only while the note is hovered or being edited.
+  await editor.focus();
   const bodyHeight = await editor.evaluate(el => el.parentElement!.getBoundingClientRect().height / Number(document.documentElement.style.zoom || 1));
   expect(bodyHeight).toBeCloseTo(sample.bodyHeight, 0);
   expect(await editor.evaluate(el => {

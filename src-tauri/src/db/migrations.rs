@@ -23,6 +23,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0013_clip_stable_order.sql"),
     include_str!("migrations/0014_note_background_lock.sql"),
     include_str!("migrations/0015_note_items.sql"),
+    include_str!("migrations/0016_note_edit_lock.sql"),
 ];
 
 /// Build an actual historical schema for upgrade and backup regression fixtures.
@@ -109,11 +110,11 @@ mod tests {
             ).unwrap().query_map([], |row| row.get::<_, String>(0)).unwrap()
                 .collect::<Result<Vec<_>, _>>().unwrap());
             tables.iter().map(|table| {
-                // v14 adds notes.bg_locked; every column that existed before must be unchanged.
+                // v14 adds notes.bg_locked and v16 notes.edit_locked; every column that existed before must be unchanged.
                 let names: Vec<String> = db.prepare(&format!("SELECT name FROM pragma_table_info('{table}')")).unwrap()
                     .query_map([], |row| row.get::<_, String>(0)).unwrap()
                     .collect::<Result<Vec<_>, _>>().unwrap()
-                    .into_iter().filter(|name| name != "bg_locked").collect();
+                    .into_iter().filter(|name| name != "bg_locked" && name != "edit_locked").collect();
                 let mut stmt = db.prepare(&format!("SELECT {} FROM {table} ORDER BY 1, 2", names.join(","))).unwrap();
                 let columns = stmt.column_count();
                 stmt.query_map([], |row| (0..columns).map(|i| row.get(i)).collect::<Result<Vec<Value>, _>>())
@@ -128,7 +129,7 @@ mod tests {
         let before = data(&conn);
         run(&mut conn).unwrap();
         assert_eq!(data(&conn), before, "index migration must preserve every user column and FTS shadow row");
-        assert_eq!(conn.query_row("SELECT count(*) FROM notes WHERE bg_locked <> 0", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+        assert_eq!(conn.query_row("SELECT count(*) FROM notes WHERE bg_locked <> 0 OR edit_locked <> 0", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
         assert_eq!(schema(&conn), schema(&migrated()), "new and upgraded backup schemas must agree");
         let columns: Vec<(String, bool)> = conn.prepare(
             "SELECT name,desc FROM pragma_index_xinfo('clips_recent') WHERE key=1 ORDER BY seqno",
@@ -291,6 +292,22 @@ mod tests {
         assert!(!note.bg_locked);
         assert_eq!((note.color.as_str(), note.bg_opacity, note.updated_at), ("blue", 37, 20));
         assert!(conn.execute("UPDATE notes SET bg_locked = 2", []).is_err());
+    }
+
+    #[test]
+    fn v15_notes_migrate_editable() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        test_schema_at(&conn, 15);
+        conn.execute(
+            "INSERT INTO notes(doc,content_text,title,color,created_at,updated_at,bg_locked) VALUES (?1,'body','title','blue',10,20,1)",
+            [crate::db::notes::EMPTY_DOC],
+        ).unwrap();
+        run(&mut conn).unwrap();
+        let note = crate::db::notes::get(&conn, 1).unwrap().unwrap();
+        assert!(!note.edit_locked);
+        assert!(note.bg_locked);
+        assert_eq!((note.title.as_str(), note.updated_at), ("title", 20));
+        assert!(conn.execute("UPDATE notes SET edit_locked = 2", []).is_err());
     }
 
     #[test]

@@ -66,14 +66,17 @@ static SESSION_HWND: AtomicIsize = AtomicIsize::new(0);
 static INTERACTIVE_CLOSE: LazyLock<Mutex<CloseGuardState>> = LazyLock::new(Default::default);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum CloseDisposition {
-    /// User interactively closed the focused note (e.g. `Alt+F4` / `Alt+Space` -> Close).
-    HideAndPersist,
+pub(crate) enum CloseIgnoreReason {
+    /// Interactive system close (`Alt+F4` / `Alt+Space` -> Close) on any sticky note.
+    /// Repeated `Alt+F4` presses when shutting down Windows pass focus from closed apps onto
+    /// open sticky notes; ignoring system close prevents notes from silently saving `visible = 0`
+    /// and disappearing on the next boot. Notes are hidden only via explicit UI controls.
+    Interactive,
     /// OS session shutdown/reboot/logoff is in progress; never alter `notes.visible`.
-    IgnoreShutdown,
+    Shutdown,
     /// External `WM_CLOSE` (Restart Manager, updater, `taskkill`, shutdown utility) without
     /// interactive user close intent; keep `notes.visible` intact.
-    IgnoreExternal,
+    External,
 }
 
 #[derive(Default)]
@@ -97,13 +100,13 @@ impl CloseGuardState {
     }
 }
 
-pub(crate) fn decide_close(shutting_down: bool, interactive: bool) -> CloseDisposition {
+pub(crate) fn decide_close(shutting_down: bool, interactive: bool) -> CloseIgnoreReason {
     if shutting_down {
-        CloseDisposition::IgnoreShutdown
+        CloseIgnoreReason::Shutdown
     } else if interactive {
-        CloseDisposition::HideAndPersist
+        CloseIgnoreReason::Interactive
     } else {
-        CloseDisposition::IgnoreExternal
+        CloseIgnoreReason::External
     }
 }
 
@@ -453,7 +456,7 @@ pub(crate) fn install_close_guard(window: &WebviewWindow) {
 }
 
 /// Classifies a `WindowEvent::CloseRequested` on a sticky note window.
-pub(crate) fn classify_note_close(window: &WebviewWindow) -> CloseDisposition {
+pub(crate) fn classify_note_close(window: &WebviewWindow) -> CloseIgnoreReason {
     let shutting_down = is_shutting_down();
     #[cfg(windows)]
     let interactive = window
@@ -474,14 +477,18 @@ mod tests {
 
     #[test]
     fn shutdown_always_blocks_persisting_close_even_with_interactive_mark() {
-        assert_eq!(decide_close(true, true), CloseDisposition::IgnoreShutdown);
-        assert_eq!(decide_close(true, false), CloseDisposition::IgnoreShutdown);
+        assert_eq!(decide_close(true, true), CloseIgnoreReason::Shutdown);
+        assert_eq!(decide_close(true, false), CloseIgnoreReason::Shutdown);
     }
 
     #[test]
     fn external_wm_close_without_interactive_mark_does_not_persist_hide() {
-        assert_eq!(decide_close(false, false), CloseDisposition::IgnoreExternal);
-        assert_eq!(decide_close(false, true), CloseDisposition::HideAndPersist);
+        assert_eq!(decide_close(false, false), CloseIgnoreReason::External);
+    }
+
+    #[test]
+    fn alt_f4_never_hides_any_sticky_note() {
+        assert_eq!(decide_close(false, true), CloseIgnoreReason::Interactive);
     }
 
     #[test]

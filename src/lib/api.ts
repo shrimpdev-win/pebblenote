@@ -99,6 +99,8 @@ export interface Note {
   bgOpacity?: number;
   /** Kept as is when colour, background or opacity is applied to all existing notes. */
   bgLocked?: boolean;
+  /** Edit lock: the note shows only its title and text until it is double-clicked. */
+  editLocked?: boolean;
 }
 
 export interface NotePatch {
@@ -115,6 +117,7 @@ export interface NotePatch {
   bgTransparent?: boolean;
   bgOpacity?: number;
   bgLocked?: boolean;
+  editLocked?: boolean;
 }
 
 export const PAGE_SIZE = 50;

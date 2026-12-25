@@ -1,12 +1,13 @@
 import { listen } from "@tauri-apps/api/event";
 import { invoke } from "@tauri-apps/api/core";
+import { Selection } from "@tiptap/pm/state";
 import { EditorContent, useEditor, useEditorState, type Editor } from "@tiptap/react";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { t, useT, type Key } from "../i18n";
 import { api, settingsApi, type AppSettings, type Note as NoteModel, type NotePatch } from "../lib/api";
 import { BackgroundLayer, backgroundOpacity, effectiveBackground } from "./Background";
 import { ItemShelf } from "./Items";
-import { blobHashes, blobHashOf, extensions, FONT_FAMILIES, FONT_SIZES, isOpenableUrl, looksLikeMarkdown, TEXT_COLORS } from "./editor";
+import { blobHashes, blobHashOf, extensions, FONT_FAMILIES, FONT_SIZES, isOpenableUrl, looksLikeMarkdown, TEXT_COLORS, toggleTask } from "./editor";
 import styles from "./Note.module.css";
 import { uiZoom } from "../lib/theme";
 import { WindowControlIcon } from "../lib/WindowControlIcon";
@@ -49,6 +50,19 @@ function parseDoc(doc: string) {
 }
 
 /**
+ * Where an image meant for `pos` goes. TipTap would replace an empty line with the image; the
+ * cursor in that line then lands on an image and selects it, so the next key or paste deletes
+ * it. The line is kept instead: below the image, or above it where a line must come first (lists).
+ */
+function imagePlace(editor: Editor, pos: number): { pos: number; besideEmptyLine: boolean } {
+  const $pos = editor.state.doc.resolve(pos);
+  if (!$pos.parent.isTextblock || $pos.parent.childCount > 0) return { pos, besideEmptyLine: false };
+  const index = $pos.index(-1);
+  const fitsAbove = $pos.node(-1).canReplaceWith(index, index, editor.schema.nodes.image);
+  return { pos: fitsAbove ? $pos.before() : $pos.after(), besideEmptyLine: true };
+}
+
+/**
  * Uploads pasted/dropped image files and inserts them sequentially in the original order,
  * each right after the previous one.
  *
@@ -59,8 +73,15 @@ function insertImages(editor: Editor, files: File[], runTask: (key: string, work
   const images = files.filter((f) => f.type.startsWith("image/"));
   if (images.length === 0) return false;
   // A paste replaces the selection, as any paste does; that happens now, not after the upload.
-  if (at === undefined && !editor.state.selection.empty) editor.commands.deleteSelection();
+  const replacing = at === undefined && !editor.state.selection.empty;
+  if (replacing) editor.commands.deleteSelection();
   let pos = Math.min(at ?? editor.state.selection.from, editor.state.doc.content.size);
+  // Deleting a selected image can select its neighbour, which the next key or paste would delete.
+  if (replacing && !editor.state.selection.empty) {
+    const { doc, tr } = editor.state;
+    const text = Selection.findFrom(doc.resolve(pos), 1, true) ?? Selection.findFrom(doc.resolve(pos), -1, true);
+    if (text) editor.view.dispatch(tr.setSelection(text));
+  }
   let inserting = false;
   // Text typed at the same spot stays after the image (-1); our own insert moves past it (1).
   const follow = ({ transaction }: { transaction: { mapping: { map(pos: number, assoc?: number): number } } }) => {
@@ -75,13 +96,16 @@ function insertImages(editor: Editor, files: File[], runTask: (key: string, work
       const bytes = new Uint8Array(await file.arrayBuffer());
       const url = (await api.blobPut(bytes)).url;
       if (editor.isDestroyed) throw new Error("editor_closed_during_upload");
+      const place = imagePlace(editor, Math.min(pos, editor.state.doc.content.size));
       inserting = true;
       try {
         // The user's selection is left where it is.
-        editor.commands.insertContentAt(Math.min(pos, editor.state.doc.content.size), { type: "image", attrs: { src: url } }, { updateSelection: false });
+        editor.commands.insertContentAt(place.pos, { type: "image", attrs: { src: url } }, { updateSelection: false });
       } finally {
         inserting = false;
       }
+      // Beside a kept empty line, the next image of this batch follows this one (an image is 1 long).
+      if (place.besideEmptyLine) pos = place.pos + 1;
       next++;
     }
     // Kept while a failed batch waits for a retry; dropped once every image is in.
@@ -343,9 +367,18 @@ export default function Note({ id, themeVersion }: { id: number; themeVersion: n
   const saveTimer = useRef<number | undefined>(undefined);
   const editorRef = useRef<Editor | null>(null);
   const titleRef = useRef("");
+  /** The stored title this window last loaded or wrote; null when a failed write leaves it
+   *  unknown. The title counts as edited here only while `titleRef` differs from it, so saving
+   *  the body never undoes a rename made in the library. */
+  const baseTitle = useRef<string | null>("");
   const ready = useRef(false);
   const refreshNoteRef = useRef<(() => Promise<void>) | null>(null);
   const activeFlush = useRef<number | null>(null);
+  /** The edit lock as the editor must obey it right now; `note.editLocked` is the stored value. */
+  const lockedRef = useRef(false);
+  const lockBusy = useRef(false);
+  /** Whether the note was locked when the current click sequence began. */
+  const armed = useRef(false);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [loadFailed, setLoadFailed] = useState(false);
@@ -367,12 +400,15 @@ export default function Note({ id, themeVersion }: { id: number; themeVersion: n
   const sessionRef = useRef<SaveSession<NoteDraft> | null>(null);
   if (!sessionRef.current) {
     sessionRef.current = new SaveSession<NoteDraft>(async (draft, { checkpointFailed }) => {
+      const titleEdited = draft.title !== baseTitle.current;
       try {
         await invoke("note_save", {
-          id, title: draft.title, doc: draft.doc, contentText: draft.text, contentMd: draft.markdown, blobHashes: draft.blobs,
+          id, title: draft.title, titleEdited, doc: draft.doc, contentText: draft.text, contentMd: draft.markdown, blobHashes: draft.blobs,
           checkpointFailed, session: nativeSession.current,
         });
+        if (titleEdited) baseTitle.current = draft.title;
       } catch (e) {
+        if (titleEdited) baseTitle.current = null;
         setSaveError(saveFailure(e));
         throw e;
       }
@@ -459,6 +495,15 @@ export default function Note({ id, themeVersion }: { id: number; themeVersion: n
     editorProps: {
       // Memos are scribbles, not documents: no browser spellcheck squiggles.
       attributes: { "aria-label": t("note.placeholder"), spellcheck: "false", autocorrect: "off", autocapitalize: "off" },
+      handleDOMEvents: {
+        // A locked note still takes ticks, and nothing else. Not while it loads, saves before
+        // closing, or is being locked or unlocked.
+        change: (view, event) => {
+          const box = event.target as HTMLElement;
+          if (view.editable || !lockedRef.current || lockBusy.current || !ready.current || activeFlush.current !== null) return false;
+          return box.matches('input[type="checkbox"]') && toggleTask(view, box);
+        },
+      },
       handlePaste: (_view, event) => {
         const data = event.clipboardData;
         const editor = editorRef.current;
@@ -513,6 +558,7 @@ export default function Note({ id, themeVersion }: { id: number; themeVersion: n
         throw new Error("invalid_native_recovery_state");
       }
       setNote(n);
+      lockedRef.current = Boolean(n.editLocked);
       let local: NoteDraft | null = null;
       try { local = readDraft(localStorage.getItem(draftKey)); } catch { /* native journal remains available */ }
       const persisted = recovery.checkpoint;
@@ -525,19 +571,23 @@ export default function Note({ id, themeVersion }: { id: number; themeVersion: n
       // decide whether a remaining draft contains unsaved user input.
       const initialTitle = draft?.title ?? n.title;
       titleRef.current = initialTitle;
+      baseTitle.current = n.title;
       setTitle(initialTitle);
-      editor.commands.setContent(parseDoc(draft?.doc ?? n.doc), { emitUpdate: false });
+      // Loading is not an edit: in the undo history, the first Ctrl+Z would empty the note
+      // and the emptied document would then be saved.
+      editor.chain().setMeta("addToHistory", false)
+        .setContent(parseDoc(draft?.doc ?? n.doc), { emitUpdate: false }).run();
       ready.current = true;
       // TipTap emits an update for setEditable by default. Lock/unlock is not
       // user input and must not replace recovery state or create a blank draft.
-      editor.setEditable(activeFlush.current === null, false);
+      editor.setEditable(activeFlush.current === null && !lockedRef.current, false);
       setLoadFailed(false);
       setSaveError(null);
       if (draft) {
         setDraftRecovered(true);
         session.update(draft);
       }
-      if (document.hasFocus() && !n.contentText && n.doc.length < 80) editor?.commands.focus("end");
+      if (!lockedRef.current && document.hasFocus() && !n.contentText && n.doc.length < 80) editor?.commands.focus("end");
     };
     const load = async (retryTransient = false) => {
       try {
@@ -614,14 +664,14 @@ export default function Note({ id, themeVersion }: { id: number; themeVersion: n
           activeFlush.current = null;
           setSaveError(session.failedTasks.length ? t("note.uploadFailed", { name: session.failedTasks[0].split(":").slice(1).join(":") }) : saveFailure(error));
           setFrozen(false);
-          editorRef.current?.setEditable(ready.current, false);
+          editorRef.current?.setEditable(ready.current && !lockedRef.current, false);
           await invoke("note_flush_ack", { id, request, success: false }).catch(() => {});
         }
       }).then((stop) => { unlistenFlush = stop; }),
       subscribe<{ timeout?: boolean }>("note://resume", (e) => {
         activeFlush.current = null;
         setFrozen(false);
-        editorRef.current?.setEditable(ready.current, false);
+        editorRef.current?.setEditable(ready.current && !lockedRef.current, false);
         if (e.payload?.timeout) setSaveError(t("note.saveTimeout"));
       }).then((stop) => { unlistenResume = stop; }),
     ]).catch(() => {}).finally(() => {
@@ -664,25 +714,45 @@ export default function Note({ id, themeVersion }: { id: number; themeVersion: n
     return () => { void off.then((f) => f()); };
   }, [id]);
 
+  const applyEditable = useCallback(() => {
+    editorRef.current?.setEditable(ready.current && activeFlush.current === null && !lockedRef.current, false);
+  }, []);
+
   useEffect(() => {
     let generation = 0;
     let disposed = false;
     const refresh = async () => {
       const request = ++generation;
       const titleAtRequest = titleRef.current;
-      const wasDirty = session.dirty;
+      const baseAtRequest = baseTitle.current;
       try {
         const n = await api.noteGet(id);
         if (disposed || request !== generation) return;
         setNote((prev) =>
           prev
-            ? { ...prev, title: n.title, color: n.color, alwaysOnTop: n.alwaysOnTop, desk: n.desk, bgHash: n.bgHash, bgChoices: n.bgChoices, bgTint: n.bgTint, bgBlur: n.bgBlur, bgPos: n.bgPos, bgTransparent: n.bgTransparent, bgOpacity: n.bgOpacity, bgLocked: n.bgLocked }
+            ? { ...prev, title: n.title, color: n.color, alwaysOnTop: n.alwaysOnTop, desk: n.desk, bgHash: n.bgHash, bgChoices: n.bgChoices, bgTint: n.bgTint, bgBlur: n.bgBlur, bgPos: n.bgPos, bgTransparent: n.bgTransparent, bgOpacity: n.bgOpacity, bgLocked: n.bgLocked, editLocked: n.editLocked }
             : n,
         );
-        // Renamed from the library: update the field unless the user is typing in it.
-        if (!wasDirty && !session.dirty && titleRef.current === titleAtRequest && document.activeElement?.tagName !== "INPUT") {
-          setTitle(n.title);
-          titleRef.current = n.title;
+        if (!lockBusy.current && lockedRef.current !== Boolean(n.editLocked)) {
+          lockedRef.current = Boolean(n.editLocked);
+          applyEditable();
+        }
+        // Renamed from the library: take the new title over, even with unsaved body text or the
+        // field focused. Only a title edited in this window wins over it.
+        if (n.title === titleRef.current || titleRef.current !== titleAtRequest) return;
+        // This window's own title write finished meanwhile, so the answer may predate it.
+        if (baseTitle.current !== baseAtRequest) { void refresh(); return; }
+        if (titleRef.current !== baseTitle.current) return;
+        // The backend trims titles; leave a space the user has just typed in the field alone.
+        if (titleRef.current.trim() === n.title && document.activeElement?.tagName === "INPUT") return;
+        setTitle(n.title);
+        titleRef.current = n.title;
+        baseTitle.current = n.title;
+        // A pending draft still carries the old title, which recovery after a crash would restore.
+        if (session.dirty) {
+          remember();
+          window.clearTimeout(saveTimer.current);
+          saveTimer.current = window.setTimeout(() => void save().catch(() => {}), 400);
         }
       } catch (error) { if (!disposed && request === generation) setSaveError(errorText(error)); }
     };
@@ -691,7 +761,7 @@ export default function Note({ id, themeVersion }: { id: number; themeVersion: n
       if (e.payload.id === id) void refresh();
     });
     return () => { disposed = true; refreshNoteRef.current = null; void off.then((f) => f()); };
-  }, [id, session]);
+  }, [id, session, remember, save, applyEditable]);
 
   const patch = async (p: NotePatch) => { await api.notePatch(id, p); await refreshNoteRef.current?.(); };
   const runAction = (work: Promise<unknown>) => {
@@ -706,6 +776,7 @@ export default function Note({ id, themeVersion }: { id: number; themeVersion: n
     return () => window.removeEventListener("keydown", onKey, true);
   }, [imgMenu]);
   const onBodyContextMenu = (e: React.MouseEvent) => {
+    if (lockedRef.current) return;
     const img = (e.target as HTMLElement).closest?.("img");
     const hash = blobHashOf(img?.getAttribute("src"));
     if (!img || !hash) return;
@@ -749,6 +820,79 @@ export default function Note({ id, themeVersion }: { id: number; themeVersion: n
   };
   const hide = async () => {
     try { await api.noteHide(id); } catch (error) { setSaveError((previous) => previous ?? saveFailure(error)); }
+  };
+  const locked = Boolean(note?.editLocked);
+  /** Turns the edit lock on or off. What was typed is saved before the note is locked, so a
+   *  locked note never holds unsaved text. Resolves to whether the change was stored. */
+  const setLock = async (next: boolean) => {
+    if (lockBusy.current || !ready.current || activeFlush.current !== null) return false;
+    lockBusy.current = true;
+    setActionError(null);
+    try {
+      if (next) {
+        lockedRef.current = true;
+        applyEditable();
+        setImgMenu(null);
+        if (panelOpen) await api.notePanelToggle(id, false).then((open) => { if (!open) setPanelOpen(false); }, () => {});
+        await flush();
+      }
+      await api.notePatch(id, { editLocked: next });
+      lockedRef.current = next;
+      setNote((prev) => prev && { ...prev, editLocked: next });
+      return true;
+    } catch (error) {
+      lockedRef.current = !next;
+      setActionError(next ? saveFailure(error) : errorText(error));
+      return false;
+    } finally {
+      lockBusy.current = false;
+      applyEditable();
+      void refreshNoteRef.current?.();
+    }
+  };
+  /** A double-click anywhere on a locked note unlocks it and puts the caret where it was clicked. */
+  const unlockAt = async (target: HTMLElement, left: number, top: number) => {
+    const onTitle = Boolean(target.closest(`.${styles.titleBox}`));
+    const input = surfaceRef.current?.querySelector<HTMLInputElement>(`.${styles.title}`);
+    // Measured now: unlocking brings back the toolbar and the shelf, which move the text.
+    const pos = target.closest(".ProseMirror") ? editorRef.current?.view.posAtCoords({ left, top })?.pos : undefined;
+    if (!await setLock(false)) return;
+    if (onTitle) input?.focus();
+    else editorRef.current?.commands.focus(pos ?? "end");
+  };
+  const onScrollbar = (target: HTMLElement, x: number) => {
+    const box = target.getBoundingClientRect();
+    return target.clientWidth > 0 && target.scrollHeight > target.clientHeight && (x - box.left) * target.offsetWidth / box.width >= target.clientLeft + target.clientWidth;
+  };
+  /** Runs before Tauri's own title-bar handler, for which a double-click means "maximize". */
+  const onSurfacePress = (e: React.MouseEvent) => {
+    if (e.button !== 0) return;
+    if (e.detail <= 1) armed.current = locked;
+    if (!locked || e.detail < 2) return;
+    const target = e.target as HTMLElement;
+    if (target.closest('[role="alert"]') || onScrollbar(target, e.clientX)) return;
+    // Ticking twice in a row is two ticks, not a double-click on the note.
+    if (target.closest('.ProseMirror li > label')) return;
+    e.preventDefault();
+    e.stopPropagation();
+    // A lock made by the first press of this same double-click stays on.
+    if (!armed.current || e.ctrlKey || e.metaKey) return;
+    void unlockAt(target, e.clientX, e.clientY);
+  };
+  const onLockClick = (e: React.MouseEvent) => {
+    // detail 0 is the keyboard, which has no double-click: it switches the lock both ways.
+    if (e.detail === 0) void setLock(!locked);
+    else if (e.detail === 1 && !armed.current) void setLock(true);
+  };
+  const blockWhenLocked = (e: React.DragEvent) => {
+    if (!locked) return;
+    e.preventDefault();
+    e.stopPropagation();
+    e.dataTransfer.dropEffect = "none";
+  };
+  /** Text that is not editable would follow its links inside this window. Ctrl+click still opens them. */
+  const blockLockedLink = (e: React.MouseEvent) => {
+    if (locked && (e.target as HTMLElement).closest("a")) e.preventDefault();
   };
   const pinned = Boolean(note?.desk);
   /** Opens the settings popup beside the note, or closes it. The backend owns that window.
@@ -804,25 +948,33 @@ export default function Note({ id, themeVersion }: { id: number; themeVersion: n
       ref={surfaceRef}
       data-note-surface
       role="main"
-      className={`${styles.note} ${hasBg ? styles.hasBg : ""} ${transparent ? styles.clearSurface : ""} ${hideBackground ? styles.transparent : ""} ${active || panelOpen ? "" : styles.inactive}`}
+      className={`${styles.note} ${hasBg ? styles.hasBg : ""} ${transparent ? styles.clearSurface : ""} ${hideBackground ? styles.transparent : ""} ${active || panelOpen ? "" : styles.inactive} ${locked ? styles.locked : ""}`}
+      data-edit-locked={locked || undefined}
       inert={frozen}
       aria-busy={frozen}
       style={noteColorStyle(color)}
+      onMouseDownCapture={onSurfacePress}
+      onClickCapture={blockLockedLink}
+      onAuxClickCapture={blockLockedLink}
+      onDragOverCapture={blockWhenLocked}
+      onDropCapture={blockWhenLocked}
       onMouseDown={() => {
         if (imgMenu) setImgMenu(null);
       }}
     >
       {!hideBackground && <BackgroundLayer note={note} opacity={opacity} />}
-      <div className={styles.bar} data-tauri-drag-region title={snap ? t("note.snapHint") : undefined} onDoubleClick={(e) => e.preventDefault()}>
+      <div className={styles.bar} data-tauri-drag-region title={locked ? t("note.lockedTip") : snap ? t("note.snapHint") : undefined} onDoubleClick={(e) => e.preventDefault()}>
         {/* The field is only as wide as its text, so the rest of the bar stays free for dragging. */}
-        <span className={styles.titleBox} data-value={title || t("note.titlePlaceholder")}>
+        <span className={styles.titleBox} data-value={title || (locked ? "" : t("note.titlePlaceholder"))} data-empty={!title || undefined} data-tauri-drag-region={locked || undefined}>
           <input
             className={styles.title}
             size={1}
             value={title}
             disabled={frozen || !ready.current}
+            readOnly={locked}
+            tabIndex={locked ? -1 : undefined}
             aria-label={t("note.titleLabel")}
-            placeholder={t("note.titlePlaceholder")}
+            placeholder={locked ? "" : t("note.titlePlaceholder")}
             maxLength={100}
             spellCheck={false}
             onChange={(e) => {
@@ -839,13 +991,18 @@ export default function Note({ id, themeVersion }: { id: number; themeVersion: n
           />
         </span>
         <span className={styles.spacer} data-tauri-drag-region />
-        {(pinned || note?.alwaysOnTop) && (
+        {!locked && (pinned || note?.alwaysOnTop) && (
           <span className={styles.chip} data-tauri-drag-region data-note-place={pinned ? "desk" : "top"}
             title={t(pinned ? "note.panel.placeDeskHint" : "note.panel.placeTopHint")}>
             <WindowControlIcon kind={pinned ? "magnet" : "top"} />
             <span>{t(pinned ? "note.panel.placeDesk" : "note.panel.placeTop")}</span>
           </span>
         )}
+        <button type="button" className={styles.lock} disabled={!note} aria-pressed={locked}
+          title={t(locked ? "note.lockedTip" : "note.lockTip")} aria-label={t("note.lock")} onClick={onLockClick}>
+          <WindowControlIcon kind="lock" />
+        </button>
+        {!locked && <>
         {/* The list of every note, hidden ones included: people looked for it on the note itself. */}
         <button type="button" className={styles.library} title={t("note.library")} aria-label={t("note.library")}
           onClick={() => runAction(api.openPanel("library"))}>
@@ -866,6 +1023,7 @@ export default function Note({ id, themeVersion }: { id: number; themeVersion: n
           <span>{t("note.settings")}</span>
         </button>
         <button type="button" title={t("note.hideTip")} aria-label={t("note.hideTip")} onClick={hide}><WindowControlIcon kind="close" /></button>
+        </>}
       </div>
 
       {actionError && (
@@ -910,8 +1068,8 @@ export default function Note({ id, themeVersion }: { id: number; themeVersion: n
       )}
 
       <EditorContent editor={editor} className={styles.body} onContextMenu={onBodyContextMenu} />
-      {note && <ItemShelf noteId={id} onError={setActionError} />}
-      {editor && <Toolbar editor={editor} />}
+      {editor && !locked && <Toolbar editor={editor} />}
+      {note && !locked && <ItemShelf noteId={id} onError={setActionError} />}
     </div>
   );
 }

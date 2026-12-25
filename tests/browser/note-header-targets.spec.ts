@@ -1,9 +1,10 @@
 import { expect, test, type Page } from "@playwright/test";
 import { writeFile } from "node:fs/promises";
-import { noteLibraryButton, noteSettingsButton, openApp, patchNote } from "./mock";
+import { noteLibraryButton, noteLockButton, noteSettingsButton, openApp, patchNote } from "./mock";
 
 const settingsName = "Settings for this note (colour, background, placement)";
 const hideName = "Hide (you can reopen it from the library)";
+const lockName = "Lock editing";
 const libraryName = "Open the note library (all notes, hidden notes)";
 const calls = (page: Page, cmd: string) =>
   page.evaluate((cmd) => (window as any).__mock.calls.filter((call: any) => call.cmd === cmd).map((call: any) => call.args), cmd);
@@ -30,11 +31,11 @@ function measureBar(page: Page) {
 }
 
 const samples = [
-  { width: 260, height: 240, fontSize: 13, compact: false, library: true },
+  { width: 260, height: 240, fontSize: 13, compact: false, library: true, chip: true },
   // 169px of bar: the title keeps the room, and the library is opened from the Settings popup.
-  { width: 260, height: 240, fontSize: 20, compact: true, library: false },
-  { width: 200, height: 160, fontSize: 13, compact: true, library: true },
-  { width: 200, height: 160, fontSize: 20, compact: true, library: false },
+  { width: 260, height: 240, fontSize: 20, compact: true, library: false, chip: true },
+  { width: 200, height: 160, fontSize: 13, compact: true, library: true, chip: true },
+  { width: 200, height: 160, fontSize: 20, compact: true, library: false, chip: false },
 ];
 
 for (const sample of samples) test(`${sample.width}px font ${sample.fontSize}: title, drag strip, Settings and Hide remain usable`, async ({ browser }, testInfo) => {
@@ -50,7 +51,7 @@ for (const sample of samples) test(`${sample.width}px font ${sample.fontSize}: t
       expect(measure.dragHit, place).toBe(true);
       expect(measure.title.width, place).toBeGreaterThanOrEqual(23.98);
       expect(measure.title.height, place).toBeGreaterThanOrEqual(23.98);
-      expect(measure.buttons.map((button) => button.name), place).toEqual(sample.library ? [libraryName, settingsName, hideName] : [settingsName, hideName]);
+      expect(measure.buttons.map((button) => button.name), place).toEqual(sample.library ? [lockName, libraryName, settingsName, hideName] : [lockName, settingsName, hideName]);
       for (const button of measure.buttons) {
         expect(button.width, `${place}: ${button.name}`).toBeGreaterThanOrEqual(23.98);
         expect(button.height, `${place}: ${button.name}`).toBeGreaterThanOrEqual(23.98);
@@ -62,17 +63,20 @@ for (const sample of samples) test(`${sample.width}px font ${sample.fontSize}: t
       expect(hide.x + hide.width / 2 - settings.x - settings.width / 2, place).toBeGreaterThanOrEqual(23.98);
       if (sample.library) {
         // The library button is an icon of its own, a full target away from Settings.
-        const library = measure.buttons[0];
+        const library = measure.buttons[1];
         expect(library.width, place).toBeCloseTo(24, 1);
         expect(library.text, place).toBe("");
         expect(settings.x + settings.width / 2 - library.x - library.width / 2, place).toBeGreaterThanOrEqual(23.98);
       }
       // A narrow note keeps the gear and drops the word; the name stays on the button.
-      expect(settings.text, place).toBe(sample.compact ? "" : "Settings");
-      if (sample.compact) expect(settings.width, place).toBeCloseTo(24, 1);
+      // A status chip on a 260px note takes the word's place as well.
+      const compact = sample.compact || place !== "normal";
+      expect(settings.text, place).toBe(compact ? "" : "Settings");
+      if (compact) expect(settings.width, place).toBeCloseTo(24, 1);
       else expect(settings.width, place).toBeGreaterThan(40);
-      expect(Boolean(measure.chip), place).toBe(place !== "normal");
-      if (measure.chip) {
+      // The smallest note at the largest text has no room for the chip.
+      expect(Boolean(measure.chip?.width), place).toBe(place !== "normal" && sample.chip);
+      if (measure.chip?.width) {
         expect(measure.chip.x, place).toBeGreaterThanOrEqual(measure.drag.right - 0.02);
         expect(measure.chip.right, place).toBeLessThanOrEqual(measure.buttons[0].x + 0.02);
       }
@@ -85,18 +89,22 @@ for (const sample of samples) test(`${sample.width}px font ${sample.fontSize}: t
 
     // The status chip takes room from the title, never from the buttons or the drag strip.
     await patchNote(page, { alwaysOnTop: true });
-    await expect(page.locator('[data-note-place="top"]')).toBeVisible();
+    await expect(page.locator('[data-note-place="top"]')).toBeVisible({ visible: sample.chip });
+    await expect(page.locator('[data-note-place="top"]')).toHaveCount(1);
     const onTop = await checkBar("top");
     await page.evaluate(() => (window as any).__TAURI_INTERNALS__.invoke("note_desk_attach", { id: 1 }));
-    await expect(page.locator('[data-note-place="desk"]')).toBeVisible();
+    await expect(page.locator('[data-note-place="desk"]')).toHaveCount(1);
+    await expect(page.locator('[data-note-place="desk"]')).toBeVisible({ visible: sample.chip });
     const onDesk = await checkBar("desk");
     await page.screenshot({ path: testInfo.outputPath("header-chip.png") });
     await writeFile(testInfo.outputPath("header-measurements.json"), JSON.stringify({ sample, measure, onTop, onDesk }, null, 2));
 
-    // Keyboard: title, the library (where it is drawn), Settings, Hide, in that order; the chip is not a stop.
+    // Keyboard: title, the lock, the library (where it is drawn), Settings, Hide, in that order; the chip is not a stop.
     const settings = page.getByRole("button", { name: settingsName, exact: true });
     const hide = page.getByRole("button", { name: hideName, exact: true });
     await title.focus();
+    await page.keyboard.press("Tab");
+    await expect(noteLockButton(page)).toBeFocused();
     await page.keyboard.press("Tab");
     if (sample.library) {
       await expect(noteLibraryButton(page)).toBeFocused();
@@ -268,6 +276,8 @@ test("a chip names what is switched on for the note, and is not a control", asyn
   })).toEqual({ tag: "SPAN", role: null, tabIndex: -1, controls: 0, drag: true, hit: true });
   await noteTitle(page).focus();
   await page.keyboard.press("Tab");
+  await expect(noteLockButton(page)).toBeFocused();
+  await page.keyboard.press("Tab");
   await expect(noteLibraryButton(page)).toBeFocused();
   await page.keyboard.press("Tab");
   await expect(noteSettingsButton(page)).toBeFocused();
@@ -292,9 +302,9 @@ for (const [name, value] of [["an empty title", ""], ["a short title", "Todo"]])
     await expect(noteTitle(page)).toHaveValue(value);
     const measure = await measureBar(page);
     // The title field is as wide as its text (or its placeholder), not as wide as the bar.
-    // With the library button beside Settings the free strip is no longer over half of a 360px bar
-    // (about 45% in English with the placeholder), but it is still the widest part of it.
-    expect(measure.drag.width).toBeGreaterThan(measure.bar.width * 0.4);
+    // With the lock and library buttons beside Settings the free strip is no longer over half of a 360px bar
+    // (about 37% in English with the placeholder), but it is still the widest part of it.
+    expect(measure.drag.width).toBeGreaterThan(measure.bar.width * 0.35);
     for (const part of [measure.title, ...measure.buttons]) expect(measure.drag.width).toBeGreaterThan(part.width);
     expect(measure.title.width).toBeLessThan(90);
     expect(measure.title.width).toBeGreaterThanOrEqual(40);
@@ -307,7 +317,7 @@ for (const [name, value] of [["an empty title", ""], ["a short title", "Todo"]])
     expect(typed.drag.width).toBeGreaterThanOrEqual(23.98);
     expect(typed.dragHit).toBe(true);
     await noteTitle(page).fill("");
-    await expect.poll(async () => (await measureBar(page)).drag.width).toBeGreaterThan(measure.bar.width * 0.4);
+    await expect.poll(async () => (await measureBar(page)).drag.width).toBeGreaterThan(measure.bar.width * 0.35);
   });
 }
 

@@ -104,6 +104,58 @@ test("a deleted row stays hidden through a delayed write and a delayed list refr
   await expect(page.locator("#clip-2")).toHaveAttribute("aria-selected", "true");
 });
 
+/** SQLite hands the highest deleted id to the next insert: a delete, then a copy that gets the same id. */
+async function reuseDeletedId(page: Page) {
+  await page.evaluate(() => {
+    const target = window as any;
+    const invoke = target.__TAURI_INTERNALS__.invoke;
+    target.__TAURI_INTERNALS__.invoke = async (cmd: string, args: any) => {
+      const result = await invoke(cmd, args);
+      if (cmd !== "clip_delete") return result;
+      const rows = target.__mock.clips;
+      for (const id of args.ids) {
+        const index = rows.findIndex((row: any) => row.id === id);
+        if (index >= 0) rows.splice(index, 1);
+      }
+      target.__mock.emit("clip://removed", { ids: args.ids });
+      return args.ids.length;
+    };
+    target.__copyAgain = (id: number, preview: string, at: number) => {
+      const rows = target.__mock.clips;
+      rows.push({ ...rows[0], id, preview, pinned: false, createdAt: at, lastUsedAt: at });
+      target.__mock.emit("clip://added", { id });
+    };
+  });
+}
+const copyAgain = (page: Page, id: number, preview: string, at: number) =>
+  page.evaluate(([id, preview, at]) => (window as any).__copyAgain(id, preview, at), [id, preview, at] as const);
+const emit = (page: Page, event: string, payload: unknown = null) =>
+  page.evaluate(([event, payload]) => (window as any).__mock.emit(event, payload), [event, payload] as const);
+
+for (const reset of [true, false]) {
+  test(`a clip copied after a delete shows although it took the deleted id (reopened, reset ${reset})`, async ({ page }) => {
+    await open(page);
+    await reuseDeletedId(page);
+    await page.keyboard.press("Delete");
+    await emit(page, "flyout://hidden");
+    await expect.poll(() => deletes(page)).toEqual([[1]]);
+    await copyAgain(page, 1, "Copied after the delete", 100);
+    await emit(page, "flyout://shown", { reset });
+    await expect(page.locator("#clip-1")).toContainText("Copied after the delete");
+    await expect(page.getByRole("option")).toHaveCount(2);
+
+    // The new clip is an ordinary one: it can be deleted, and its id reused, once more.
+    await page.locator("#clip-1").click();
+    await page.keyboard.press("Delete");
+    await expect(page.locator("#clip-1")).toHaveCount(0);
+    await page.clock.runFor(5000);
+    await expect.poll(() => deletes(page)).toEqual([[1], [1]]);
+    await copyAgain(page, 1, "Third clip with this id", 200);
+    await page.clock.runFor(150);
+    await expect(page.locator("#clip-1")).toContainText("Third clip with this id");
+  });
+}
+
 test("a failed delete restores its row and leaves a newer undo action intact", async ({ page }, testInfo) => {
   await page.setViewportSize({ width: 320, height: 480 });
   await open(page);

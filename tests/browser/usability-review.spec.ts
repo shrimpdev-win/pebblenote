@@ -83,7 +83,7 @@ test("flyout maximum text size keeps header controls and the complete image menu
 });
 
 // The note's in-window menu is gone: its settings open in a popup window beside the note, so
-// the minimum note only has to keep the two bar buttons reachable (the popup's own layout
+// the minimum note only has to keep the lock and these two bar buttons reachable (the popup's own layout
 // is covered in note-panel.spec).
 for (const language of ["en", "ko"]) {
   test(`minimum note keeps its Settings and Hide buttons within the paper at maximum text size (${language})`, async ({ page }, testInfo) => {
@@ -99,7 +99,7 @@ for (const language of ["en", "ko"]) {
     const [strip] = await geometry(page, bar);
     await writeFile(testInfo.outputPath("note-layout.json"), JSON.stringify({ strip, layout }, null, 2));
     await page.screenshot({ path: testInfo.outputPath("note-small.png") });
-    expect(layout).toHaveLength(2);
+    expect(layout).toHaveLength(3);
     expect.soft(strip.scrollWidth).toBeLessThanOrEqual(strip.clientWidth + 1);
     const target = 24 * 20 / 13;
     for (const button of layout) {
@@ -109,11 +109,11 @@ for (const language of ["en", "ko"]) {
       expect.soft(button.width, button.text!).toBeGreaterThanOrEqual(target - 0.1);
       expect.soft(button.height, button.text!).toBeGreaterThanOrEqual(target - 0.1);
     }
-    expect.soft(layout[0].right).toBeLessThanOrEqual(layout[1].x + 0.1);
-    // Both are operable where they are drawn.
+    for (const at of [1, 2]) expect.soft(layout[at - 1].right).toBeLessThanOrEqual(layout[at].x + 0.1);
+    // Settings and Hide are operable where they are drawn (the lock has its own spec).
     const buttons = page.locator(shown);
-    await buttons.first().click();
-    await expect(buttons.first()).toHaveAttribute("aria-expanded", "true");
+    await buttons.nth(1).click();
+    await expect(buttons.nth(1)).toHaveAttribute("aria-expanded", "true");
     expect(await page.evaluate(() => (window as any).__mock.calls.filter((call: any) => call.cmd === "note_panel_toggle").map((call: any) => call.args))).toEqual([{ id: 1, open: true }]);
     await buttons.last().click();
     await expect.poll(() => page.evaluate(() => (window as any).__mock.calls.filter((call: any) => call.cmd === "note_hide").length)).toBe(1);

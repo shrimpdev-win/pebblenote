@@ -44,7 +44,8 @@ fn pinned() -> Vec<HWND> {
     PINNED.with(|windows| windows.borrow().iter().map(|&hwnd| HWND(hwnd as _)).collect())
 }
 
-fn is_pinned(hwnd: HWND) -> bool {
+/// Only meaningful on the UI thread, which owns the note windows.
+pub(crate) fn is_pinned(hwnd: HWND) -> bool {
     PINNED.with(|windows| windows.borrow().contains(&(hwnd.0 as isize)))
 }
 

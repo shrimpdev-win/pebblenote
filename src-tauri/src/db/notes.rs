@@ -57,6 +57,8 @@ pub struct Note {
     pub bg_choices: Vec<String>,
     /// Bulk "apply to existing notes" skips this note's colour, background and opacity.
     pub bg_locked: bool,
+    /// The note window shows only the title and body, read-only, until it is unlocked.
+    pub edit_locked: bool,
 }
 
 /// Native window creation does not need the editor body or image references.
@@ -208,7 +210,7 @@ impl Note {
 
 const COLUMNS: &str = "id, doc, content_text, color, x, y, w, h, monitor, always_on_top, visible, z, created_at,
     updated_at, deleted_at, title, content_md, bg_hash, bg_tint, bg_blur, bg_pos,
-    (SELECT group_concat(blob_hash) FROM note_blobs nb WHERE nb.note_id = notes.id), bg_transparent, bg_choices, bg_opacity, desk, bg_locked";
+    (SELECT group_concat(blob_hash) FROM note_blobs nb WHERE nb.note_id = notes.id), bg_transparent, bg_choices, bg_opacity, desk, bg_locked, edit_locked";
 
 fn from_row(r: &Row) -> Result<Note, r2d2_sqlite::rusqlite::Error> {
     Ok(Note {
@@ -238,6 +240,7 @@ fn from_row(r: &Row) -> Result<Note, r2d2_sqlite::rusqlite::Error> {
         bg_choices: row_background_choices(r, 23, 17)?,
         bg_opacity: r.get(24)?,
         bg_locked: r.get(26)?,
+        edit_locked: r.get(27)?,
         images: r
             .get::<_, Option<String>>(21)?
             .map(|s| s.split(',').map(str::to_owned).collect())
@@ -383,12 +386,20 @@ pub fn validate_content(c: &Content) -> AppResult<()> {
 
 /// Commits a renderer revision as one unit, including its title and image references.
 pub fn save_editor(conn: &mut Connection, id: i64, title: &str, c: &Content, at: i64) -> AppResult<()> {
+    save_revision(conn, id, Some(title), c, at)
+}
+
+/// Like [`save_editor`], but `None` keeps the stored title: the note window did not touch it, so
+/// its copy may be older than a rename made from the library.
+pub fn save_revision(conn: &mut Connection, id: i64, title: Option<&str>, c: &Content, at: i64) -> AppResult<()> {
     validate_content(c)?;
     let tx = conn.transaction()?;
     let note = get(&tx, id)?.ok_or_else(|| crate::error::AppError::Other(crate::i18n::t("err.noteNotFound")))?;
     if note.deleted_at.is_some() { return Err(crate::error::AppError::Other(crate::i18n::t("err.noteNotFound"))); }
     update_content(&tx, id, c, at)?;
-    patch(&tx, id, &Patch { title: Some(title.into()), ..Default::default() }, at)?;
+    if let Some(title) = title {
+        patch(&tx, id, &Patch { title: Some(title.into()), ..Default::default() }, at)?;
+    }
     tx.commit()?;
     Ok(())
 }
@@ -424,6 +435,7 @@ pub struct Patch {
     pub bg_transparent: Option<bool>,
     pub bg_opacity: Option<i64>,
     pub bg_locked: Option<bool>,
+    pub edit_locked: Option<bool>,
 }
 
 pub fn patch(conn: &Connection, id: i64, p: &Patch, at: i64) -> AppResult<()> {
@@ -472,12 +484,21 @@ pub fn patch(conn: &Connection, id: i64, p: &Patch, at: i64) -> AppResult<()> {
     if let Some(locked) = p.bg_locked {
         set_background_lock(conn, id, locked)?;
     }
+    if let Some(locked) = p.edit_locked {
+        set_edit_lock(conn, id, locked)?;
+    }
     Ok(())
 }
 
 /// A preference about bulk changes, not content: it leaves `updated_at` alone.
 pub fn set_background_lock(conn: &Connection, id: i64, locked: bool) -> AppResult<()> {
     conn.execute("UPDATE notes SET bg_locked = ?2 WHERE id = ?1", params![id, locked])?;
+    Ok(())
+}
+
+/// Locking a note is not an edit either: it leaves `updated_at` alone.
+pub fn set_edit_lock(conn: &Connection, id: i64, locked: bool) -> AppResult<()> {
+    conn.execute("UPDATE notes SET edit_locked = ?2 WHERE id = ?1", params![id, locked])?;
     Ok(())
 }
 
@@ -597,9 +618,10 @@ pub fn background_blobs(conn: &Connection) -> AppResult<HashSet<String>> {
     Ok(set)
 }
 
-/// Hiding a note, or showing it from the library ("꺼내기"), also unpins it from the desktop.
+/// Hides or shows a note. Its place on the desktop (`desk`) is kept, so a hidden pinned note
+/// comes back pinned.
 pub fn set_visible(conn: &Connection, id: i64, visible: bool) -> AppResult<()> {
-    conn.execute("UPDATE notes SET visible = ?2, desk = 0 WHERE id = ?1", params![id, visible])?;
+    conn.execute("UPDATE notes SET visible = ?2 WHERE id = ?1", params![id, visible])?;
     Ok(())
 }
 
@@ -877,6 +899,20 @@ mod tests {
     }
 
     #[test]
+    fn saving_only_the_body_keeps_a_title_renamed_elsewhere() {
+        let mut c = conn();
+        let n = create(&c, &NewNote { content_text: "previous", at: 1, ..Default::default() }).unwrap();
+        patch(&c, n.id, &Patch { title: Some("renamed".into()), ..Default::default() }, 2).unwrap();
+        let doc = serde_json::json!({"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"body"}]}]}).to_string();
+        let content = Content { doc: &doc, text: "body", markdown: "body", blobs: &[] };
+        save_revision(&mut c, n.id, None, &content, 3).unwrap();
+        let saved = get(&c, n.id).unwrap().unwrap();
+        assert_eq!((saved.title.as_str(), saved.content_text.as_str()), ("renamed", "body"));
+        save_revision(&mut c, n.id, Some("typed"), &content, 4).unwrap();
+        assert_eq!(get(&c, n.id).unwrap().unwrap().title, "typed");
+    }
+
+    #[test]
     fn create_stacks_and_lists_visible() {
         let c = conn();
         let a = create(&c, &NewNote { content_text: "a", at: 1, ..Default::default() }).unwrap();
@@ -893,7 +929,7 @@ mod tests {
     }
 
     #[test]
-    fn desk_notes_restore_apart_from_windows_and_window_visibility_detaches_them() {
+    fn desk_notes_stay_pinned_while_hidden_and_are_windows_only_when_visible() {
         let c = conn();
         let ids = |rows: Vec<WindowState>| rows.into_iter().map(|w| w.id).collect::<Vec<_>>();
         let a = create(&c, &NewNote { at: 1, ..Default::default() }).unwrap();
@@ -908,10 +944,14 @@ mod tests {
         assert!(listed.iter().any(|n| n.id == b.id && n.visible && n.desk));
         assert!(listed.iter().any(|n| n.id == a.id && n.visible && !n.desk));
 
-        // Hiding or showing as a window takes the note off the desktop background.
+        // Hiding closes the window but remembers where the note was placed.
         set_visible(&c, b.id, false).unwrap();
         assert!(desk_windows(&c).unwrap().is_empty());
-        assert!(!get(&c, b.id).unwrap().unwrap().desk);
+        assert_eq!(ids(visible_windows(&c).unwrap()), [a.id]);
+        assert!(get(&c, b.id).unwrap().unwrap().desk);
+        set_visible(&c, b.id, true).unwrap();
+        assert_eq!(ids(desk_windows(&c).unwrap()), [b.id], "a hidden pinned note comes back pinned");
+        set_visible(&c, b.id, false).unwrap();
         // Attaching a hidden note puts it back on the desktop; detaching leaves an ordinary window.
         assert!(set_desk(&c, b.id, true).unwrap());
         assert!(get(&c, b.id).unwrap().unwrap().visible);

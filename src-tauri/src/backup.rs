@@ -619,11 +619,11 @@ mod tests {
         ).unwrap();
         let data = |db: &Connection| -> Vec<Vec<Vec<Value>>> {
             ["clips", "notes", "note_blobs", "settings"].iter().map(|table| {
-                // v14 adds notes.bg_locked; every column the backup already had must be unchanged.
+                // v14 adds notes.bg_locked and v16 notes.edit_locked; every column the backup already had must be unchanged.
                 let names: Vec<String> = db.prepare(&format!("SELECT name FROM pragma_table_info('{table}')")).unwrap()
                     .query_map([], |row| row.get::<_, String>(0)).unwrap()
                     .collect::<Result<Vec<_>, _>>().unwrap()
-                    .into_iter().filter(|name| name != "bg_locked").collect();
+                    .into_iter().filter(|name| name != "bg_locked" && name != "edit_locked").collect();
                 let mut stmt = db.prepare(&format!("SELECT {} FROM {table} ORDER BY 1, 2", names.join(","))).unwrap();
                 let columns = stmt.column_count();
                 stmt.query_map([], |row| (0..columns).map(|i| row.get(i)).collect::<Result<Vec<Value>, _>>())
@@ -642,7 +642,7 @@ mod tests {
         migrations::run(&mut fresh).unwrap();
         assert_eq!(schema(&candidate).unwrap(), schema(&fresh).unwrap());
         assert_eq!(data(&candidate), before, "backup migration must preserve every stored user column");
-        assert_eq!(candidate.query_row("SELECT count(*) FROM notes WHERE bg_locked <> 0", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+        assert_eq!(candidate.query_row("SELECT count(*) FROM notes WHERE bg_locked <> 0 OR edit_locked <> 0", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
         assert_eq!(marker(&target), "\"historical backup\"");
         let ids: Vec<i64> = crate::db::clips::list(&candidate, &crate::db::clips::ListQuery {
             query: Some("searchable".into()), limit: 51, ..Default::default()

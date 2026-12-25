@@ -4,6 +4,7 @@ import { t, useT, type Key } from "../i18n";
 import { api, blobUrl, settingsApi, type AppSettings, type Note, type NoteColor, type NotePatch } from "../lib/api";
 import { ColorPicker } from "../lib/ColorPicker";
 import { contrastText, noteColorHex, notePaper } from "../lib/colors";
+import { ConfirmDialog } from "../lib/ConfirmDialog";
 import { errorText } from "../lib/errors";
 import { uiZoom } from "../lib/theme";
 import { TrashIcon } from "../lib/TrashIcon";
@@ -88,6 +89,9 @@ export default function NotePanel({ id, themeVersion }: { id: number; themeVersi
   const [more, setMore] = useState(false);
   const [multi, setMulti] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
+  /** What "apply to all notes" will do once confirmed: exactly what was on screen when asked. */
+  const [applyAll, setApplyAll] = useState<{ background: NonNullable<Parameters<typeof settingsApi.applyBackgroundAll>[0]>; choices: string[]; count: number } | null>(null);
+  const applyAllRef = useRef<HTMLButtonElement>(null);
   const headRef = useRef<HTMLElement>(null);
   const innerRef = useRef<HTMLDivElement>(null);
   const footRef = useRef<HTMLElement>(null);
@@ -354,8 +358,8 @@ export default function NotePanel({ id, themeVersion }: { id: number; themeVersi
                     <button type="button" className={styles.button} onClick={() => void run(() => api.noteBackgroundFromClipboard(id), received)}>{t("note.panel.bgFromClipboard")}</button>
                     <button type="button" className={styles.button} onClick={() => void saveDefault()}>{t("note.panel.saveDefault")}</button>
                     {activeBg && (
-                      <button type="button" className={styles.button}
-                        onClick={() => void run(() => settingsApi.applyBackgroundAll(activeBg, savedChoices), (count) => setNotice(t("settings.noteBgApplied", { n: Number(count) })))}>
+                      <button ref={applyAllRef} type="button" className={styles.button}
+                        onClick={() => void run(() => settingsApi.notesCountActive(), (count) => setApplyAll({ background: activeBg, choices: savedChoices, count: Number(count) }))}>
                         {t("note.panel.applyBgAll")}
                       </button>
                     )}
@@ -419,6 +423,23 @@ export default function NotePanel({ id, themeVersion }: { id: number; themeVersi
           {t("note.panel.appSettings")} <Icon name="external" />
         </button>
       </footer>
+
+      {applyAll && (
+        <ConfirmDialog
+          title={t("note.panel.applyBgAll")}
+          message={`${t("settings.applyExistingCount", { n: applyAll.count })}\n${t("note.panel.applyBgAllNew")}`}
+          confirmLabel={t("settings.applyExistingConfirm")}
+          busy={busy}
+          // The dialog opened while its button was disabled, so the focus goes back by hand.
+          onCancel={() => { applyAllRef.current?.focus(); setApplyAll(null); }}
+          onConfirm={() => {
+            const { background, choices } = applyAll;
+            applyAllRef.current?.focus();
+            setApplyAll(null);
+            void run(() => settingsApi.applyBackgroundAll(background, choices), (count) => setNotice(t("settings.noteBgApplied", { n: Number(count) })));
+          }}
+        />
+      )}
     </div>
   );
 }

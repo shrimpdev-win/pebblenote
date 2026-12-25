@@ -300,7 +300,7 @@ pub async fn note_delete(app: AppHandle, id: i64) -> AppResult<()> {
 pub async fn note_save(
     app: AppHandle, state: State<'_, AppState>, id: i64, title: String,
     doc: String, content_text: String, content_md: String, blob_hashes: Vec<String>,
-    checkpoint_failed: Option<bool>, session: Option<String>,
+    checkpoint_failed: Option<bool>, session: Option<String>, title_edited: Option<bool>,
 ) -> AppResult<()> {
     let _storage = crate::storage::lock();
     // The recovery journal could not take this revision; the database save still goes ahead,
@@ -310,7 +310,8 @@ pub async fn note_save(
     }
     let mut conn = state.pool.get()?;
     let content = notes::Content { doc: &doc, text: &content_text, markdown: &content_md, blobs: &blob_hashes };
-    notes::save_editor(&mut conn, id, &title, &content, now_ms())?;
+    let new_title = (title_edited != Some(false)).then_some(title.as_str());
+    notes::save_revision(&mut conn, id, new_title, &content, now_ms())?;
     crate::drafts::clear_saved(&state.paths, id, &title, &content)?;
     let _ = app.emit("note://changed", serde_json::json!({ "id": id }));
     Ok(())
@@ -2000,5 +2001,21 @@ mod appearance_tests {
         notes::patch(&conn, locked.id, &notes::Patch { bg_opacity: Some(55), bg_locked: Some(false), ..Default::default() }, 7).unwrap();
         assert_eq!(notes::get(&conn, locked.id).unwrap().unwrap().bg_opacity, 55);
         assert_eq!(apply_color_all(&mut conn, notes::COLORS[3], 8).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn the_edit_lock_is_stored_without_counting_as_an_edit() {
+        let conn = database();
+        let note = notes::create(&conn, &notes::NewNote { title: "kept", at: 1, ..Default::default() }).unwrap();
+        assert!(!note.edit_locked);
+        for locked in [true, false] {
+            notes::patch(&conn, note.id, &notes::Patch { edit_locked: Some(locked), ..Default::default() }, 9).unwrap();
+            let stored = notes::get(&conn, note.id).unwrap().unwrap();
+            assert_eq!((stored.edit_locked, stored.bg_locked, stored.updated_at, stored.title.as_str()), (locked, false, 1, "kept"));
+        }
+        // A change that says nothing about the lock leaves it alone.
+        notes::patch(&conn, note.id, &notes::Patch { edit_locked: Some(true), ..Default::default() }, 9).unwrap();
+        notes::patch(&conn, note.id, &notes::Patch { bg_opacity: Some(40), ..Default::default() }, 10).unwrap();
+        assert!(notes::get(&conn, note.id).unwrap().unwrap().edit_locked);
     }
 }

@@ -104,6 +104,7 @@
 .bar button.settings[aria-expanded="true"] { background: var(--note-active, rgba(0, 0, 0, 0.1)); }
 /* Opens the note library. Kept apart from the outlined Settings button. */
 .bar button.library { margin-right: 2px; }
+.bar button.lock { margin-right: 2px; }
 /* What is switched on for this note (always on top / on the desktop). Not a control. */
 .chip {
   display: inline-flex;
@@ -125,15 +126,25 @@
   .chip { padding: 0 4px; margin-right: 4px; }
   .chip span { display: none; }
 }
+/* The default note with a status chip: the word gives way so the title stays readable. */
+@container (max-width: 280px) {
+  .chip ~ button.settings { flex: 0 0 24px; width: 24px; padding: 0; margin-right: 0; box-shadow: none; }
+  .chip ~ button.settings span { display: none; }
+}
 @container (max-width: 240px) {
   .bar button.settings { flex: 0 0 24px; width: 24px; padding: 0; margin-right: 0; box-shadow: none; }
   .bar button.settings span { display: none; }
-  .bar button.library { margin-right: 0; }
+  .bar button.library, .bar button.lock { margin-right: 0; }
 }
-/* The smallest note at the largest text: with a status chip the title gives way, so the
-   Hide button is not pushed out of the window. */
-@container (max-width: 160px) {
+/* Small notes: with a status chip the title gives way, so the Hide button is not pushed out
+   of the window. */
+@container (max-width: 210px) {
   .titleBox { min-width: 24px; }
+}
+/* The smallest note at the largest text has no room for the chip; the Settings popup shows
+   the same state. */
+@container (max-width: 160px) {
+  .chip { display: none; }
 }
 /* Below this a third button would take the room the title needs beside a status chip
    (the default note at the largest text is 169px wide): the library stays reachable
@@ -141,9 +152,9 @@
 @container (max-width: 180px) {
   .bar button.library { display: none; }
 }
-/* Inactive notes hide the title bar (space is kept so text doesn't jump); hover brings it back for dragging. */
+/* Inactive notes hide the title bar (space is kept so text doesn't jump); hover brings it back for dragging. :where() adds no weight, so the :focus-within rule further down still wins. */
 .bar { transition: opacity 0.15s, background-color 0.15s; }
-.note.inactive:not(:hover) .bar { opacity: 0; background: transparent; border-bottom-color: transparent; }
+.note.inactive:not(:hover):where(:not(.locked)) .bar { opacity: 0; background: transparent; border-bottom-color: transparent; }
 /* Optional persistent title, without exposing the whole inactive toolbar or
    changing its reserved height. A title-only backing stays readable on images
    and fully transparent paper. Focus/hover retains the normal editing controls. */
@@ -159,6 +170,20 @@
 :global(:root[data-note-title-always-visible]) .note.inactive:not(:hover):not(:focus-within) .title {
   background: var(--note-bar);
 }
+
+/* Edit lock: only the title and the text, with no strip behind them even under the pointer.
+   The lock button alone returns on hover or keyboard focus. */
+.locked .titleBox { margin-left: 5px; }
+.locked .title { pointer-events: none; }
+.locked .titleBox[data-empty] .title { background: transparent; }
+.locked .bar > button.lock { margin-right: 0; }
+.note.locked .bar {
+  background: transparent;
+  border-bottom-color: transparent;
+  backdrop-filter: none;
+}
+.note.locked:not(:hover):not(:has(.bar :focus-visible)) .bar > button.lock { opacity: 0; }
+.note.locked .titleBox:not([data-empty]) .title { background: var(--note-bar); }
 
 .menu {
   position: absolute;
@@ -235,7 +260,9 @@
 .body :global(.ProseMirror a) { color: var(--note-link); }
 .body :global(.ProseMirror blockquote) { border-left: 3px solid rgba(0, 0, 0, 0.2); padding-left: 8px; color: var(--note-muted); }
 
-/* Formatting toolbar: shown while hovering or editing. */
+/* Formatting toolbar: shown while hovering or editing. Otherwise it takes no room, so the text
+   runs to the bottom edge; when it appears only the lower end of the text area gives way and
+   the lines above stay where they are. It sits above the shelf, which therefore never moves. */
 .toolbar {
   flex: none;
   display: flex;
@@ -246,15 +273,17 @@
   border-top: 1px solid rgba(0, 0, 0, 0.07);
   background: var(--note-bg);
   opacity: 0;
-  transition: opacity 0.12s;
+  position: absolute;
+  inset: auto 0 0;
+  pointer-events: none;
   /* Narrow notes wrap the toolbar onto more rows instead of hiding buttons. */
-  position: relative;
   flex-wrap: wrap;
   row-gap: 2px;
 }
 .toolbarControls { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 0; min-width: 0; width: 100%; }
 .note:hover .toolbar,
-.note:focus-within .toolbar { opacity: 1; }
+.note:focus-within .toolbar,
+.note .toolbarPinned { position: relative; opacity: 1; pointer-events: auto; transition: opacity 0.12s; }
 .toolbar button {
   min-width: 21px;
   height: 22px;
@@ -284,8 +313,6 @@
 }
 
 
-/* Toolbar stays visible while one of its popups is open. */
-.toolbarPinned { opacity: 1; }
 .toolbar .dropBtn { display: inline-flex; align-items: center; justify-content: center; gap: 1px; padding: 0 3px; min-width: 28px; font-size: 12px; }
 .highlightBtn {
   display: flex;

@@ -375,6 +375,9 @@ struct ExportNote {
     /// Excluded from bulk appearance changes. Optional like the fields above.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     bg_locked: bool,
+    /// Read-only until unlocked in the note window. Optional like the fields above.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    edit_locked: bool,
 }
 
 fn default_bg_opacity() -> u8 { 100 }
@@ -465,6 +468,7 @@ fn export_locked(_storage: &std::sync::MutexGuard<'_, ()>, conn: &Connection, st
             bg_transparent: n.bg_transparent,
             bg_opacity: n.bg_opacity,
             bg_locked: n.bg_locked,
+            edit_locked: n.edit_locked,
             title: n.title,
             color: n.color,
             doc: n.doc,
@@ -844,6 +848,7 @@ fn import_locked(_storage: &std::sync::MutexGuard<'_, ()>, conn: &mut Connection
         notes::update_content(&tx, created.id, &content, n.updated_at)?;
         notes::set_background_with_choices(&tx, created.id, background.as_ref(), &choices)?;
         notes::set_background_lock(&tx, created.id, n.bg_locked)?;
+        notes::set_edit_lock(&tx, created.id, n.edit_locked)?;
         notes::set_visible(&tx, created.id, false)?;
     }
     let mut clip_count = 0;
@@ -1192,6 +1197,31 @@ mod tests {
         export(&source, &store, &legacy, "test", 60).unwrap();
         assert_eq!(import(&mut conn, &target, &legacy, 70).unwrap().notes, 1);
         assert!(notes::list(&conn, Filter::All, None, Sort::Created).unwrap().iter().any(|note| note.color == "yellow"));
+    }
+
+    #[test]
+    fn the_edit_lock_survives_export_and_import() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = AppPaths::at(dir.path().join("source")); paths.ensure().unwrap();
+        let store = BlobStore::new(&paths);
+        let mut source = Connection::open_in_memory().unwrap(); migrations::run(&mut source).unwrap();
+        for title in ["locked", "open"] {
+            let note = notes::create(&source, &NewNote { title, content_text: title, at: 1, ..Default::default() }).unwrap();
+            notes::set_edit_lock(&source, note.id, title == "locked").unwrap();
+        }
+        let archive = dir.path().join("lock.zip");
+        assert_eq!(export(&source, &store, &archive, "test", 10).unwrap().notes, 2);
+        let mut zip = open_archive(&archive).unwrap();
+        let manifest: serde_json::Value = serde_json::from_reader(zip.by_name("manifest.json").unwrap()).unwrap();
+        // Only a locked note carries the field, so other archives look as they did before.
+        assert_eq!(manifest["notes"].as_array().unwrap().iter().filter(|note| note.get("editLocked").is_some()).count(), 1);
+        let paths_b = AppPaths::at(dir.path().join("target")); paths_b.ensure().unwrap();
+        let target = BlobStore::new(&paths_b);
+        let mut conn = Connection::open_in_memory().unwrap(); migrations::run(&mut conn).unwrap();
+        assert_eq!(import(&mut conn, &target, &archive, 20).unwrap().notes, 2);
+        for note in notes::list(&conn, Filter::All, None, Sort::Created).unwrap() {
+            assert_eq!(note.edit_locked, note.title == "locked", "{}", note.title);
+        }
     }
 
     #[test]
