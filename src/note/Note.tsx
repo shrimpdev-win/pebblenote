@@ -404,7 +404,7 @@ export default function Note({ id, themeVersion }: { id: number; themeVersion: n
       try {
         await invoke("note_save", {
           id, title: draft.title, titleEdited, doc: draft.doc, contentText: draft.text, contentMd: draft.markdown, blobHashes: draft.blobs,
-          checkpointFailed, session: nativeSession.current,
+          checkpointFailed, session: nativeSession.current, draftAt: draft.at,
         });
         if (titleEdited) baseTitle.current = draft.title;
       } catch (e) {

@@ -1,0 +1,423 @@
+/* Frameless companion tag popup beside the clipboard flyout (Design Variant 1B / #2). */
+.panel {
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  background: var(--panel-solid);
+  color: var(--text);
+  border: var(--border-w) solid var(--panel-border);
+  border-radius: var(--radius-panel);
+  font-size: 13px;
+  line-height: 1.4;
+  user-select: none;
+  overflow: hidden;
+}
+
+.panel :focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.searchBar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 10px 10px 8px;
+  border-bottom: 1px solid var(--line);
+}
+
+.searchBox {
+  flex: 1;
+  min-width: 0;
+  height: 30px;
+  border-radius: var(--radius-btn);
+  background: var(--input-bg);
+  border: 1px solid var(--line-strong);
+  display: flex;
+  align-items: center;
+  padding: 0 8px;
+  gap: 6px;
+  color: var(--sub);
+}
+
+.searchBox:focus-within {
+  border-color: var(--accent);
+}
+
+.searchBox input {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  outline: 0;
+  background: transparent;
+  font: inherit;
+  font-size: 12px;
+  color: var(--text);
+}
+
+.searchBox input::placeholder {
+  color: var(--sub);
+  opacity: 1;
+}
+
+.closeBtn {
+  flex: none;
+  width: 26px;
+  height: 26px;
+  border: 0;
+  border-radius: var(--radius-btn);
+  background: transparent;
+  color: var(--sub);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+
+.closeBtn:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+
+.subBar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--line);
+  background: var(--hover);
+  font-size: 11px;
+}
+
+.switchBtn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  border: 0;
+  background: transparent;
+  font: inherit;
+  font-size: 11px;
+  color: var(--sub);
+  padding: 3px 4px;
+  border-radius: var(--radius-btn);
+  cursor: pointer;
+}
+
+.switchBtn:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+
+.switchTrack {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  width: 28px;
+  height: 16px;
+  padding: 2px;
+  border: 1px solid var(--line-strong);
+  border-radius: 16px;
+  background: var(--input-bg);
+}
+
+.switchTrack > span {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: var(--sub);
+}
+
+.switchOn {
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.switchOn .switchTrack {
+  justify-content: flex-end;
+  border-color: var(--accent);
+  background: var(--accent);
+}
+
+.switchOn .switchTrack > span {
+  background: var(--on-accent);
+}
+
+.clearBtn {
+  border: 0;
+  background: transparent;
+  color: var(--accent);
+  font: inherit;
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 5px;
+  border-radius: 4px;
+  cursor: pointer;
+}
+
+.clearBtn:hover:not(:disabled) {
+  background: var(--hover);
+}
+
+.clearBtn:disabled {
+  color: var(--sub);
+  opacity: 0.45;
+  cursor: default;
+}
+
+.list {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 6px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 32px;
+  padding: 5px 8px;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  background: transparent;
+  cursor: pointer;
+}
+
+.row:hover {
+  background: var(--hover);
+}
+
+.rowOn {
+  background: var(--accent-soft);
+  border-color: var(--line-strong);
+}
+
+.rowDim {
+  opacity: 0.48;
+}
+
+.rowCheckBtn {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  padding: 0;
+  cursor: pointer;
+}
+
+.checkbox {
+  flex: none;
+  width: 15px;
+  height: 15px;
+  border-radius: 4px;
+  border: 1.5px solid var(--line-strong);
+  background: var(--input-bg);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 10px;
+  font-weight: 700;
+}
+
+.checkboxOn {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--on-accent);
+}
+
+.dot {
+  flex: none;
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+}
+
+.name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12.5px;
+  font-weight: 500;
+}
+
+.count {
+  flex: none;
+  font-size: 11px;
+  color: var(--sub);
+  font-variant-numeric: tabular-nums;
+}
+
+.editTrigger {
+  flex: none;
+  width: 22px;
+  height: 22px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--sub);
+  font: inherit;
+  cursor: pointer;
+  opacity: 0.55;
+}
+
+.row:hover .editTrigger,
+.editTrigger:focus-visible {
+  opacity: 1;
+}
+
+.editTrigger:hover {
+  background: var(--input-bg);
+  color: var(--text);
+}
+
+.editRow {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 6px;
+  border-radius: 7px;
+  border: 1px solid var(--accent);
+  background: var(--input-bg);
+}
+
+.editRow input {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  outline: 0;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: 12px;
+}
+
+.colorCycle {
+  flex: none;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  border: 2px solid var(--line-strong);
+  padding: 0;
+  cursor: pointer;
+}
+
+.editBtn {
+  flex: none;
+  border: 0;
+  background: transparent;
+  font: inherit;
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 5px;
+  border-radius: 4px;
+  cursor: pointer;
+}
+
+.editBtnSave {
+  color: var(--accent);
+}
+
+.editBtnSave:hover {
+  background: var(--accent-soft);
+}
+
+.editBtnDelete {
+  color: var(--danger-text);
+}
+
+.editBtnDelete:hover {
+  background: var(--hover);
+}
+
+.empty {
+  padding: 24px 10px;
+  text-align: center;
+  color: var(--sub);
+  font-size: 12px;
+  line-height: 1.6;
+}
+
+.quickCreate {
+  margin-top: 8px;
+  border: 1px solid var(--line-strong);
+  background: var(--input-bg);
+  color: var(--accent);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  padding: 5px 10px;
+  border-radius: var(--radius-btn);
+  cursor: pointer;
+}
+
+.quickCreate:hover {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.error {
+  flex: none;
+  padding: 6px 10px;
+  font-size: 11px;
+  color: var(--danger-text);
+  border-top: 1px solid var(--line);
+}
+
+.foot {
+  flex: none;
+  padding: 8px 10px 10px;
+  border-top: 1px solid var(--line);
+  display: flex;
+  gap: 6px;
+}
+
+.foot input {
+  flex: 1;
+  min-width: 0;
+  height: 30px;
+  padding: 0 8px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-btn);
+  background: var(--input-bg);
+  color: var(--text);
+  font: inherit;
+  font-size: 12px;
+}
+
+.foot input:focus {
+  border-color: var(--accent);
+  outline: none;
+}
+
+.foot button {
+  flex: none;
+  height: 30px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: var(--radius-btn);
+  background: var(--accent);
+  color: var(--on-accent);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.foot button:disabled {
+  opacity: 0.55;
+  cursor: default;
+}

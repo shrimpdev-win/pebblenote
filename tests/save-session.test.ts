@@ -163,3 +163,26 @@ test("recovery chooses the newest local/native draft and prefers native on equal
   assert.equal(recoveryDraft(newer, native, null), native);
   assert.equal(recoveryDraft(newer, null, 10), newer);
 });
+
+test("when a newer edit arrives while a failing checkpoint is in flight, save writes the newest revision", async () => {
+  const firstCheckpoint = deferred();
+  const writes: [string, boolean][] = [];
+  const session = new SaveSession<string>(
+    async (value, { checkpointFailed }) => { writes.push([value, checkpointFailed]); },
+    () => {},
+    async (value) => {
+      if (value === "v1") {
+        await firstCheckpoint.promise;
+      }
+      throw new Error("journal_locked");
+    },
+  );
+  session.update("v1");
+  const saving = session.save();
+  await new Promise((r) => setImmediate(r));
+  session.update("v2");
+  firstCheckpoint.resolve();
+  await saving;
+  assert.deepEqual(writes, [["v2", true]]);
+  assert.equal(session.dirty, false);
+});

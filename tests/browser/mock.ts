@@ -64,12 +64,21 @@ export const releaseCommand = (page: Page, cmd: string) => page.evaluate((cmd) =
   state.pending.splice(0).forEach((resolve: () => void) => resolve());
 }, cmd);
 
-export async function openApp(page: Page, label: "flyout" | "settings" | "library" | "note-1" | "notepanel-1" | "welcome", options: {
+export async function openApp(page: Page, label: "flyout" | "tagpanel" | "bulkpanel" | "settings" | "library" | "note-1" | "notepanel-1" | "welcome", options: {
   items?: { id?: number; path?: string; label?: string; missing?: boolean }[];
   theme?: string; mode?: "light" | "dark"; fontSize?: number;
   draft?: object; nativeDraft?: object; localAfter?: number | null;
   checkpoint?: string; draftRead?: string; save?: string;
-  note?: object; notes?: object[]; settings?: object; clips?: object[]; generation?: string;
+  note?: object; notes?: object[]; settings?: object; clips?: object[];
+  tags?: { id?: number; name: string; color?: string; sortOrder?: number; clipCount?: number }[];
+  tagFilter?: { tagIds: number[]; untaggedOnly: boolean };
+  bulkState?: { active?: boolean; count?: number; available?: number; busy?: boolean; selectedIds?: number[] };
+  shortcuts?: { action: string; accelerator: string }[];
+  generation?: string;
+  exclusionCandidates?: {
+    running?: { exe: string; name: string }[];
+    recent?: { exe: string; name: string }[];
+  };
   holdNoteReads?: boolean; holdSettingsReads?: boolean; holdSurface?: boolean;
   waitForNoteReady?: boolean; failSurfaceTimes?: number;
   failNoteGetTimes?: number; failDraftGetTimes?: number; failSettingsGetTimes?: number;
@@ -88,15 +97,104 @@ export async function openApp(page: Page, label: "flyout" | "settings" | "librar
     const note = { id: 1, title: "", doc: empty, contentText: "", contentMd: "", images: [], imageCount: 0, color: "yellow", alwaysOnTop: false, visible: true, deletedAt: null, createdAt: 1, updatedAt: 1, bgHash: null as string | null, bgChoices: [] as string[], bgTint: 82, bgBlur: false, bgPos: 50 };
     Object.assign(note, options.note);
     if (note.bgHash && !Object.prototype.hasOwnProperty.call(options.note ?? {}, "bgChoices")) note.bgChoices = [note.bgHash];
-    const settings = { autostart: false, theme: options.theme ?? "fluent", mode: options.mode ?? "light", fontSize: options.fontSize ?? 13, windowMica: false, micaSupported: false, noteTitleAlwaysVisible: false, noteSnap: true, language: "en", resolvedLanguage: "en", systemLanguage: "en", retentionDays: 3, maxItems: 5000, captureImages: true, excludedApps: [] };
+    type MockAppRule = { exe: string; exclude: boolean; autoTagIds: number[] };
+    const normalizeTagIds = (ids: unknown): number[] => {
+      if (!Array.isArray(ids)) return [];
+      return [...new Set(ids.filter((id): id is number => typeof id === "number" && Number.isInteger(id) && id > 0))].sort((a, b) => a - b);
+    };
+    const sameExe = (a: string, b: string) => {
+      const ka = a.trim().toLowerCase();
+      const kb = b.trim().toLowerCase();
+      return ka.length > 0 && ka === kb;
+    };
+    const validateExe = (raw: unknown): string | null => {
+      const value = typeof raw === "string" ? raw : "";
+      const trimmed = value.trim();
+      const stem = trimmed.slice(0, -4);
+      const reserved = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i;
+      const tokens = stem.split(/\s+/).filter(Boolean);
+      const isCliFlag = (tok: string) => tok.startsWith("--") || /^-[A-Za-z]+$/.test(tok);
+      const valid =
+        !/[\u0000-\u001f\u007f-\u009f]/.test(value) &&
+        trimmed.length > 4 &&
+        [...trimmed].length <= 255 &&
+        !trimmed.includes("..") &&
+        !/[\\/:*?"<>|]/.test(trimmed) &&
+        /\.exe$/i.test(trimmed) &&
+        stem.length > 0 &&
+        !stem.startsWith(".") &&
+        !stem.endsWith(".") &&
+        !/\s$/.test(stem) &&
+        stem.trim().length > 0 &&
+        !(tokens.length > 1 && (/\.exe$/i.test(tokens[0]) || tokens.slice(1).some((tok) => isCliFlag(tok) || /\.exe$/i.test(tok)))) &&
+        !reserved.test(stem);
+      return valid ? `${stem}.exe` : null;
+    };
+    const syncRulesWithExcluded = (excluded: string[], existingRules?: MockAppRule[]): MockAppRule[] => {
+      const rules: MockAppRule[] = existingRules
+        ? existingRules.map((rule) => ({ exe: rule.exe, exclude: Boolean(rule.exclude), autoTagIds: normalizeTagIds(rule.autoTagIds) }))
+        : excluded.map((exe) => ({ exe, exclude: true, autoTagIds: [] }));
+      for (const exe of excluded) {
+        const match = rules.find((rule) => rule.exe === exe || sameExe(rule.exe, exe));
+        if (match) match.exclude = true;
+        else rules.push({ exe, exclude: true, autoTagIds: [] });
+      }
+      return rules;
+    };
+    const settings = { autostart: false, theme: options.theme ?? "fluent", mode: options.mode ?? "light", fontSize: options.fontSize ?? 13, windowMica: false, micaSupported: false, noteTitleAlwaysVisible: false, noteSnap: true, language: "en", resolvedLanguage: "en", systemLanguage: "en", retentionDays: 3, maxItems: 5000, captureImages: true, excludedApps: [] as string[], appRules: [] as MockAppRule[] };
     Object.assign(settings, options.settings);
+    const hasExplicitAppRules = Object.prototype.hasOwnProperty.call(options.settings ?? {}, "appRules");
+    settings.appRules = syncRulesWithExcluded(settings.excludedApps, hasExplicitAppRules ? settings.appRules : undefined);
+    settings.excludedApps = settings.appRules.filter((rule) => rule.exclude).map((rule) => rule.exe);
+    const snapshotSettings = () => ({
+      ...settings,
+      excludedApps: [...settings.excludedApps],
+      appRules: settings.appRules.map((rule) => ({ exe: rule.exe, exclude: rule.exclude, autoTagIds: [...rule.autoTagIds] })),
+    });
+    const defaultShortcuts = [
+      { action: "flyout", accelerator: "Ctrl+Shift+V" },
+      { action: "newNote", accelerator: "Ctrl+Shift+M" },
+      { action: "toggleNotes", accelerator: "Ctrl+Shift+H" },
+    ];
+    const shortcuts = (options.shortcuts ?? defaultShortcuts).map((entry) => ({ ...entry }));
     const health = { queuedItems: 2, queuedBytes: 1024, maxQueuedItems: 32, maxQueuedBytes: 67108864, skippedCount: 3, failedCount: 1, workerRestarts: 1, lastSuccessAt: 1000, lastErrorCode: "queue_overloaded", workerRunning: true };
-    const clip = (id: number, preview: string) => ({ id, preview, kind: "text", blobHash: null, width: null, height: null, isCapture: false, originUrl: null, sourceExe: "Editor.exe", sourceTitle: null, pinned: false, copyCount: 1, useCount: 0, byteSize: 10, createdAt: 1, lastUsedAt: 1, hasHtml: false });
+    const clip = (id: number, preview: string) => ({ id, preview, kind: "text", blobHash: null, width: null, height: null, isCapture: false, originUrl: null, sourceExe: "Editor.exe", sourceTitle: null, pinned: false, copyCount: 1, useCount: 0, byteSize: 10, createdAt: 1, lastUsedAt: 1, hasHtml: false, tagIds: [] as number[] });
     // Unspecified timestamps preserve a fixture's intended presentation order.
     const clips = options.clips?.map((item, index, all) => ({ ...clip(index + 1, `Clip ${index + 1}`), lastUsedAt: all.length - index, ...item }));
+    const tags = (options.tags ?? []).map((t, index) => ({ id: t.id ?? index + 1, name: t.name, color: t.color ?? "#2563eb", sortOrder: t.sortOrder ?? index, clipCount: t.clipCount ?? 0 }));
+    let nextTagId = tags.reduce((max, t) => Math.max(max, t.id), 0) + 1;
+    let tagFilter = options.tagFilter ? { tagIds: [...options.tagFilter.tagIds], untaggedOnly: Boolean(options.tagFilter.untaggedOnly) } : { tagIds: [] as number[], untaggedOnly: false };
+    let tagPanelOpen = label === "tagpanel";
+    let bulkState = {
+      active: label === "bulkpanel",
+      count: options.bulkState?.count ?? (options.bulkState?.selectedIds?.length ?? 0),
+      available: options.bulkState?.available ?? (clips?.length ?? 0),
+      busy: Boolean(options.bulkState?.busy),
+      selectedIds: [...(options.bulkState?.selectedIds ?? [])],
+      ...(options.bulkState ?? {}),
+    };
+    if (options.bulkState?.selectedIds && options.bulkState.count === undefined) {
+      bulkState.count = options.bulkState.selectedIds.length;
+    }
     const mock = target.__mock = {
-      calls: [] as { cmd: string; args: any }[], settings, note, health, clips,
+      calls: [] as { cmd: string; args: any }[], settings, note, health, clips, tags, tagFilter, bulkState, shortcuts,
+      bulkPanelNative: false, bulkPanelFits: [] as { width: number; height: number }[],
       notes: options.notes?.map((entry, index) => ({ ...note, id: index + 1, title: `Note ${index + 1}`, ...entry })),
+      exclusionCandidates: {
+        running: (options.exclusionCandidates?.running ?? []).map((entry) => ({ ...entry })),
+        recent: (options.exclusionCandidates?.recent ?? []).map((entry) => ({ ...entry })),
+      },
+      listCandidates: "ok" as "ok" | "fail" | "hold",
+      listCandidatesError: "injected_candidates_error",
+      pendingCandidates: [] as { resolve: (value?: any) => void; reject: (error: Error) => void }[],
+      pickExcludedApp: "cancel" as "cancel" | "fail" | "hold" | string,
+      pickExcludedAppError: "Could not find a local executable (.exe) target for this shortcut.",
+      pendingPickExcludedApp: [] as { resolve: (value: string | null) => void; reject: (error: Error) => void }[],
+      setAppExclusion: "ok" as "ok" | "fail" | "hold",
+      upsertAppRule: "inherit" as "inherit" | "ok" | "fail" | "hold",
+      removeAppRule: "inherit" as "inherit" | "ok" | "fail" | "hold",
+      setAppExclusionError: "injected_exclusion_write_error",
+      pendingExclusionUpdates: [] as { resolve: () => void; reject: (error: Error) => void }[],
       bulk: "ok", bulkFailures: [] as number[], pendingBulk: [] as (() => void)[], pinMany: "ok",
       saveZip: "ok", pendingZip: [] as (() => void)[],
       save: options.save ?? "ok", hidden: false, pendingSaves: [] as (() => void)[],
@@ -155,7 +253,7 @@ export async function openApp(page: Page, label: "flyout" | "settings" | "librar
             mock.failSettingsGetTimes--;
             throw new Error("injected_settings_read_error");
           }
-          const result = { ...settings };
+          const result = snapshotSettings();
           if (mock.holdSettingsReads) await new Promise<void>((resolve) => mock.pendingSettingsReads.push(resolve));
           return result;
         }
@@ -236,15 +334,116 @@ export async function openApp(page: Page, label: "flyout" | "settings" | "librar
           return Uint8Array.from(png, (char) => char.charCodeAt(0)).buffer;
         }
         if (cmd === "settings_update") {
-          Object.assign(settings, args.patch);
-          if (args.patch.clearDefaultNoteBg) {
+          const { excludedApps: _ignoredExcludedApps, appRules: _ignoredAppRules, ...writablePatch } = args.patch ?? {};
+          Object.assign(settings, writablePatch);
+          if (writablePatch.clearDefaultNoteBg) {
             (settings as any).defaultNoteBg = null;
             (settings as any).defaultNoteBgChoices = [];
           }
-          if (args.patch.clearCustomAppIcon) (settings as any).customAppIcon = null;
-          const result = { ...settings }; mock.emit("settings://changed", result);
+          if (writablePatch.clearCustomAppIcon) (settings as any).customAppIcon = null;
+          const result = snapshotSettings(); mock.emit("settings://changed", result);
           if (mock.holdSettings) await new Promise<void>((resolve) => mock.pendingSettings.push(resolve));
           return result;
+        }
+        if (cmd === "list_exclusion_candidates") {
+          if (label !== "settings") throw new Error("This action is not allowed from this window.");
+          if (mock.listCandidates === "hold") {
+            const override = await new Promise<any>((resolve, reject) => mock.pendingCandidates.push({ resolve, reject }));
+            if (override) return override;
+          }
+          if (mock.listCandidates === "fail") throw new Error(mock.listCandidatesError);
+          return {
+            running: mock.exclusionCandidates.running.map((entry: any) => ({ ...entry })),
+            recent: mock.exclusionCandidates.recent.map((entry: any) => ({ ...entry })),
+          };
+        }
+        if (cmd === "pick_excluded_app") {
+          if (label !== "settings") throw new Error("This action is not allowed from this window.");
+          if (mock.pickExcludedApp === "hold") {
+            return await new Promise<string | null>((resolve, reject) => mock.pendingPickExcludedApp.push({ resolve, reject }));
+          }
+          if (mock.pickExcludedApp === "fail") throw new Error(mock.pickExcludedAppError);
+          return mock.pickExcludedApp === "cancel" ? null : mock.pickExcludedApp;
+        }
+        if (cmd === "set_app_exclusion") {
+          if (!(label === "settings" || (label === "flyout" && args.excluded === true))) {
+            throw new Error("This action is not allowed from this window.");
+          }
+          const raw = typeof args.exe === "string" ? args.exe : "";
+          const normalized = validateExe(raw);
+          if (args.excluded && !normalized) throw new Error("Choose or enter a valid executable file (.exe).");
+          if (mock.setAppExclusion === "hold") {
+            await new Promise<void>((resolve, reject) => mock.pendingExclusionUpdates.push({ resolve, reject }));
+          }
+          if (mock.setAppExclusion === "fail") throw new Error(mock.setAppExclusionError);
+          const exe = args.excluded ? normalized! : raw;
+          const key = exe.trim().toLowerCase();
+          const currentApps: string[] = [...settings.excludedApps];
+          const rules = syncRulesWithExcluded(currentApps, settings.appRules);
+          if (args.excluded) {
+            if (!currentApps.some((item) => item.trim().toLowerCase() === key)) currentApps.push(exe);
+            const match = rules.find((rule) => rule.exe === exe || sameExe(rule.exe, exe));
+            if (match) match.exclude = true;
+            else rules.push({ exe, exclude: true, autoTagIds: [] });
+          } else {
+            for (let i = currentApps.length - 1; i >= 0; i--) {
+              if (currentApps[i] === raw || (key && currentApps[i].trim().toLowerCase() === key)) {
+                currentApps.splice(i, 1);
+              }
+            }
+            for (let i = rules.length - 1; i >= 0; i--) {
+              if (rules[i].exe === raw || sameExe(rules[i].exe, raw)) {
+                if (rules[i].autoTagIds.length === 0) rules.splice(i, 1);
+                else rules[i].exclude = false;
+              }
+            }
+          }
+          settings.excludedApps = currentApps;
+          settings.appRules = rules;
+          const result = snapshotSettings();
+          mock.emit("settings://changed", result);
+          return [...currentApps];
+        }
+        if (cmd === "upsert_app_rule") {
+          if (label !== "settings") throw new Error("This action is not allowed from this window.");
+          const exe = validateExe(args.exe);
+          if (!exe) throw new Error("Choose or enter a valid executable file (.exe).");
+          const mode = mock.upsertAppRule === "inherit" ? mock.setAppExclusion : mock.upsertAppRule;
+          if (mode === "hold") {
+            await new Promise<void>((resolve, reject) => mock.pendingExclusionUpdates.push({ resolve, reject }));
+          }
+          if (mode === "fail") throw new Error(mock.setAppExclusionError);
+          const rules = syncRulesWithExcluded(settings.excludedApps, settings.appRules);
+          const exclude = Boolean(args.exclude);
+          const autoTagIds = normalizeTagIds(args.autoTagIds);
+          const existing = rules.find((rule) => rule.exe === exe || sameExe(rule.exe, exe));
+          if (existing) {
+            existing.exclude = exclude;
+            existing.autoTagIds = autoTagIds;
+          } else {
+            rules.push({ exe, exclude, autoTagIds });
+          }
+          settings.appRules = rules;
+          settings.excludedApps = rules.filter((rule) => rule.exclude).map((rule) => rule.exe);
+          const result = snapshotSettings();
+          mock.emit("settings://changed", result);
+          return result.appRules;
+        }
+        if (cmd === "remove_app_rule") {
+          if (label !== "settings") throw new Error("This action is not allowed from this window.");
+          const raw = typeof args.exe === "string" ? args.exe : "";
+          const mode = mock.removeAppRule === "inherit" ? mock.setAppExclusion : mock.removeAppRule;
+          if (mode === "hold") {
+            await new Promise<void>((resolve, reject) => mock.pendingExclusionUpdates.push({ resolve, reject }));
+          }
+          if (mode === "fail") throw new Error(mock.setAppExclusionError);
+          const rules = syncRulesWithExcluded(settings.excludedApps, settings.appRules)
+            .filter((rule) => rule.exe !== raw && !sameExe(rule.exe, raw));
+          settings.appRules = rules;
+          settings.excludedApps = rules.filter((rule) => rule.exclude).map((rule) => rule.exe);
+          const result = snapshotSettings();
+          mock.emit("settings://changed", result);
+          return result.appRules;
         }
         if (cmd === "settings_remove_background") {
           const s = settings as any;
@@ -280,7 +479,20 @@ export async function openApp(page: Page, label: "flyout" | "settings" | "librar
         if (cmd === "notes_count_active") return (note as any).bgLocked ? 0 : 1;
         if (cmd === "app_info") return { version: "test", dataDir: "Temporary mock profile", capturePaused: false };
         if (cmd === "plugin:window|is_visible") return !mock.hidden;
-        if (cmd === "shortcuts_get") return [{ action: "flyout", accelerator: "Ctrl+Shift+V" }, { action: "newNote", accelerator: "Ctrl+Shift+M" }, { action: "toggleNotes", accelerator: "Ctrl+Shift+H" }];
+        if (cmd === "shortcuts_get") return shortcuts.map((entry) => ({ ...entry }));
+        if (cmd === "shortcut_set") {
+          const next = typeof args.accelerator === "string" ? args.accelerator.trim() : "";
+          const entry = shortcuts.find((item) => item.action === args.action);
+          if (entry) entry.accelerator = next;
+          return next;
+        }
+        if (cmd === "shortcut_reset") {
+          const fallback = defaultShortcuts.find((item) => item.action === args.action)?.accelerator ?? "";
+          const entry = shortcuts.find((item) => item.action === args.action);
+          if (entry) entry.accelerator = fallback;
+          return fallback;
+        }
+        if (cmd === "shortcuts_suspend" || cmd === "shortcuts_resume") return;
         if (cmd === "capture_health") return { ...health };
         if (cmd === "data_backups") return [];
         if (cmd === "data_storage_usage") return {
@@ -290,6 +502,10 @@ export async function openApp(page: Page, label: "flyout" | "settings" | "librar
             .map((category) => ({ category, bytes: "0", files: 0, failed: 0, skipped: 0, complete: true })),
         };
         if (cmd === "data_backup_status") return { lastSuccessMs: 1000, lastSuccessName: "test.db", lastFailureMs: 500, lastError: null };
+        if (cmd === "open_update_page") {
+          if ((mock as any).openUpdatePage === "fail") throw new Error("injected_open_update_page_error");
+          return;
+        }
         if (cmd === "data_export") return { notes: 1, clips: 2, images: 3, missingImages: 4 };
         if (cmd === "notes_all_hidden" || cmd === "flyout_pinned") return false;
         if (cmd === "note_get") {
@@ -374,12 +590,137 @@ export async function openApp(page: Page, label: "flyout" | "settings" | "librar
                 : tab === "link" ? item.kind === "link"
                 : tab === "code" ? item.kind === "code" : true;
               const searchable = [item.preview, item.sourceExe, item.sourceTitle, item.originUrl].join(" ").toLowerCase();
-              return included && (!args.query.pinnedOnly || item.pinned)
+              const itemTagIds: number[] = Array.isArray((item as any).tagIds) ? (item as any).tagIds : [];
+              const tagOk = args.query.untaggedOnly
+                ? itemTagIds.length === 0
+                : Array.isArray(args.query.tagIds) && args.query.tagIds.length > 0
+                  ? args.query.tagIds.some((tid: number) => itemTagIds.includes(tid))
+                  : true;
+              return included && tagOk && (!args.query.pinnedOnly || item.pinned)
                 && String(args.query.query ?? "").toLowerCase().split(/\s+/).every((token) => searchable.includes(token));
             }).sort((a, b) => b.lastUsedAt - a.lastUsedAt || b.id - a.id);
             return rows.slice(args.query.offset, args.query.offset + args.query.limit);
           }
           return args.query.offset || args.query.pinnedOnly || args.query.tab === "pinned" ? [] : [{ ...clip(1, args.query.query || "First clip"), lastUsedAt: 2 }, clip(2, "Second clip")];
+        }
+        if (cmd === "clip_detail") {
+          const item = clips?.find((c) => c.id === args.id) ?? clip(args.id, "Detail clip");
+          return { clip: item, fullText: (item as any).fullText ?? item.preview, ocrText: null };
+        }
+        if (cmd === "tags_list") {
+          return tags.map((t) => ({
+            ...t,
+            clipCount: clips ? clips.filter((c) => ((c as any).tagIds ?? []).includes(t.id)).length : t.clipCount,
+          }));
+        }
+        if (cmd === "tag_create") {
+          const name = String(args.name ?? "").trim();
+          if (!name) throw new Error("Enter a tag name.");
+          if (tags.some((t) => t.name.toLowerCase() === name.toLowerCase())) throw new Error("A tag with that name already exists.");
+          const created = { id: nextTagId++, name, color: args.color ?? "#2563eb", sortOrder: tags.length, clipCount: 0 };
+          tags.push(created);
+          mock.emit("tags://changed", null);
+          return created;
+        }
+        if (cmd === "tag_update") {
+          const existing = tags.find((t) => t.id === args.id);
+          if (!existing) throw new Error("Tag not found.");
+          if (args.name !== null && args.name !== undefined) {
+            const next = String(args.name).trim();
+            if (!next) throw new Error("Enter a tag name.");
+            if (tags.some((t) => t.id !== args.id && t.name.toLowerCase() === next.toLowerCase())) throw new Error("A tag with that name already exists.");
+            existing.name = next;
+          }
+          if (args.color) existing.color = args.color;
+          mock.emit("tags://changed", null);
+          return { ...existing };
+        }
+        if (cmd === "tag_delete") {
+          const idx = tags.findIndex((t) => t.id === args.id);
+          if (idx >= 0) tags.splice(idx, 1);
+          clips?.forEach((c: any) => { if (Array.isArray(c.tagIds)) c.tagIds = c.tagIds.filter((id: number) => id !== args.id); });
+          let rulesChanged = false;
+          settings.appRules.forEach((rule) => {
+            const before = rule.autoTagIds.length;
+            rule.autoTagIds = rule.autoTagIds.filter((id) => id !== args.id);
+            if (rule.autoTagIds.length !== before) rulesChanged = true;
+          });
+          if (rulesChanged) mock.emit("settings://changed", snapshotSettings());
+          if (tagFilter.tagIds.includes(args.id)) {
+            tagFilter = { ...tagFilter, tagIds: tagFilter.tagIds.filter((id) => id !== args.id) };
+            mock.tagFilter = tagFilter;
+            mock.emit("tagpanel://filter", tagFilter);
+          }
+          mock.emit("tags://changed", null);
+          mock.emit("clip://updated", { tagDeleted: args.id });
+          return idx >= 0;
+        }
+        if (cmd === "clip_tag_toggle") {
+          const item: any = clips?.find((c) => c.id === args.clipId);
+          if (item) {
+            item.tagIds = Array.isArray(item.tagIds) ? item.tagIds : [];
+            if (args.assigned && !item.tagIds.includes(args.tagId)) item.tagIds = [...item.tagIds, args.tagId];
+            if (!args.assigned) item.tagIds = item.tagIds.filter((id: number) => id !== args.tagId);
+          }
+          mock.emit("tags://changed", null);
+          mock.emit("clip://updated", { id: args.clipId });
+          return item ? { ...item } : null;
+        }
+        if (cmd === "clips_tag_many") {
+          let changed = 0;
+          clips?.forEach((c: any) => {
+            if (!args.clipIds.includes(c.id)) return;
+            c.tagIds = Array.isArray(c.tagIds) ? c.tagIds : [];
+            if (args.assigned && !c.tagIds.includes(args.tagId)) { c.tagIds = [...c.tagIds, args.tagId]; changed++; }
+            if (!args.assigned && c.tagIds.includes(args.tagId)) { c.tagIds = c.tagIds.filter((id: number) => id !== args.tagId); changed++; }
+          });
+          mock.emit("tags://changed", null);
+          mock.emit("clip://updated", { ids: args.clipIds });
+          return changed;
+        }
+        if (cmd === "tag_panel_toggle") {
+          tagPanelOpen = args.open === null || args.open === undefined ? !tagPanelOpen : Boolean(args.open);
+          mock.emit("tagpanel://state", { open: tagPanelOpen });
+          return tagPanelOpen;
+        }
+        if (cmd === "tag_panel_close") {
+          tagPanelOpen = false;
+          mock.emit("tagpanel://state", { open: false });
+          return;
+        }
+        if (cmd === "tag_panel_fit") return;
+        if (cmd === "tag_panel_get_filter") return { ...tagFilter, tagIds: [...tagFilter.tagIds] };
+        if (cmd === "tag_panel_set_filter") {
+          tagFilter = args.filter.untaggedOnly
+            ? { tagIds: [], untaggedOnly: true }
+            : { tagIds: [...new Set<number>(args.filter.tagIds ?? [])], untaggedOnly: false };
+          mock.tagFilter = tagFilter;
+          mock.emit("tagpanel://filter", tagFilter);
+          return tagFilter;
+        }
+        if (cmd === "bulk_panel_sync") {
+          const incoming = args.bulk ?? {};
+          bulkState = {
+            active: Boolean(incoming.active),
+            count: Number(incoming.count ?? 0),
+            available: Number(incoming.available ?? 0),
+            busy: Boolean(incoming.busy),
+            selectedIds: Array.isArray(incoming.selectedIds) ? [...incoming.selectedIds] : [],
+          };
+          mock.bulkState = bulkState;
+          mock.emit("bulkpanel://state", { ...bulkState, selectedIds: [...bulkState.selectedIds] });
+          return mock.bulkPanelNative ? bulkState.active : false;
+        }
+        if (cmd === "bulk_panel_get_state") return { ...bulkState, selectedIds: [...bulkState.selectedIds] };
+        if (cmd === "bulk_panel_fit") { mock.bulkPanelFits.push({ width: args.width, height: args.height }); return; }
+        if (cmd === "bulk_panel_action") {
+          mock.emit("bulkpanel://action", {
+            action: args.action,
+            tagId: args.tagId ?? null,
+            assigned: args.assigned ?? null,
+            tagName: args.tagName ?? null,
+          });
+          return;
         }
         if (cmd === "clip_pin" && clips) {
           const item = clips.find((item) => item.id === args.id);
@@ -456,6 +797,8 @@ export async function openApp(page: Page, label: "flyout" | "settings" | "librar
     }
   }
   if (label === "notepanel-1") await expect(page.locator("[data-note-panel] h1")).toBeVisible();
+  if (label === "tagpanel") await expect(page.locator("[data-tag-panel]")).toBeVisible();
+  if (label === "bulkpanel") await expect(page.locator("[data-bulk-panel]")).toBeVisible();
   if (label === "flyout") await expect(page.getByRole("combobox")).toBeVisible();
   if (label === "settings") await expect(page.getByRole("heading", { name: "Display & text", exact: true })).toBeVisible();
   if (label === "welcome") await expect(page.getByRole("heading", { level: 1 })).toBeVisible();

@@ -142,6 +142,9 @@ pub struct Clip {
     pub last_used_at: i64,
     /// Formatting (CF_HTML) is stored, so "paste as plain text" makes a difference.
     pub has_html: bool,
+    /// Tag IDs assigned to this clip in tag display order.
+    #[serde(default)]
+    pub tag_ids: Vec<i64>,
 }
 
 const CLIP_COLUMNS: &str = "id, kind, substr(text, 1, 400), blob_hash, width, height, is_capture, origin_url,
@@ -166,6 +169,7 @@ fn clip_from_row(r: &Row) -> Result<Clip, r2d2_sqlite::rusqlite::Error> {
         created_at: r.get(14)?,
         last_used_at: r.get(15)?,
         has_html: r.get(16)?,
+        tag_ids: Vec::new(),
     })
 }
 
@@ -193,6 +197,12 @@ pub struct ListQuery {
     /// Independent of the kind tab and combined with search before pagination.
     #[serde(default)]
     pub pinned_only: bool,
+    /// Filter to clips matching any of these tag IDs (ignored when `untagged_only` is true).
+    #[serde(default)]
+    pub tag_ids: Vec<i64>,
+    /// Filter to clips that have no tags assigned.
+    #[serde(default)]
+    pub untagged_only: bool,
     #[serde(default)]
     pub offset: u32,
     pub limit: u32,
@@ -262,20 +272,31 @@ fn clip_search_condition(query: &str, args: &mut Vec<Box<dyn ToSql>>) -> Option<
 /// Lists clips for the flyout by most recent use, regardless of pin state.
 /// Search tokens are AND'ed (see [`search_condition`]); source app/title and origin URL match too.
 pub fn list(conn: &Connection, q: &ListQuery) -> AppResult<Vec<Clip>> {
-    let mut wheres: Vec<&str> = Vec::new();
+    let mut wheres: Vec<String> = Vec::new();
     let mut args: Vec<Box<dyn ToSql>> = Vec::new();
 
     match q.tab {
         Tab::All | Tab::Pinned => {}
-        Tab::Text => wheres.push("kind IN ('text', 'email', 'color', 'code')"),
-        Tab::Image => wheres.push("(kind = 'image' OR (kind = 'files' AND blob_hash IS NOT NULL))"),
-        Tab::Link => wheres.push("kind = 'link'"),
-        Tab::Code => wheres.push("kind = 'code'"),
+        Tab::Text => wheres.push("kind IN ('text', 'email', 'color', 'code')".into()),
+        Tab::Image => wheres.push("(kind = 'image' OR (kind = 'files' AND blob_hash IS NOT NULL))".into()),
+        Tab::Link => wheres.push("kind = 'link'".into()),
+        Tab::Code => wheres.push("kind = 'code'".into()),
     }
-    if q.pinned_only || q.tab == Tab::Pinned { wheres.push("pinned = 1"); }
+    if q.pinned_only || q.tab == Tab::Pinned { wheres.push("pinned = 1".into()); }
+    if q.untagged_only {
+        wheres.push("NOT EXISTS (SELECT 1 FROM clip_tags ct WHERE ct.clip_id = clips.id)".into());
+    } else if !q.tag_ids.is_empty() {
+        let placeholders = vec!["?"; q.tag_ids.len()].join(", ");
+        wheres.push(format!(
+            "EXISTS (SELECT 1 FROM clip_tags ct WHERE ct.clip_id = clips.id AND ct.tag_id IN ({placeholders}))"
+        ));
+        for &tag_id in &q.tag_ids {
+            args.push(Box::new(tag_id));
+        }
+    }
 
     let search = q.query.as_deref().and_then(|query| clip_search_condition(query, &mut args));
-    if let Some(cond) = search.as_deref() {
+    if let Some(cond) = search {
         wheres.push(cond);
     }
 
@@ -291,12 +312,48 @@ pub fn list(conn: &Connection, q: &ListQuery) -> AppResult<Vec<Clip>> {
 
     let mut stmt = conn.prepare(&sql)?;
     let rows = stmt.query_map(params_from_iter(args.iter().map(|a| a.as_ref())), clip_from_row)?;
-    Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    let mut clips = rows.collect::<Result<Vec<_>, _>>()?;
+    if !clips.is_empty() {
+        let ids: Vec<i64> = clips.iter().map(|c| c.id).collect();
+        let mut tag_map = crate::db::tags::clip_tag_ids_map(conn, &ids)?;
+        for clip in &mut clips {
+            if let Some(tags) = tag_map.remove(&clip.id) {
+                clip.tag_ids = tags;
+            }
+        }
+    }
+    Ok(clips)
 }
 
 pub fn get(conn: &Connection, id: i64) -> AppResult<Option<Clip>> {
     let sql = format!("SELECT {CLIP_COLUMNS} FROM clips WHERE id = ?1");
-    Ok(conn.query_row(&sql, [id], clip_from_row).optional()?)
+    let Some(mut clip) = conn.query_row(&sql, [id], clip_from_row).optional()? else {
+        return Ok(None);
+    };
+    let mut tag_map = crate::db::tags::clip_tag_ids_map(conn, &[clip.id])?;
+    if let Some(tags) = tag_map.remove(&clip.id) {
+        clip.tag_ids = tags;
+    }
+    Ok(Some(clip))
+}
+
+/// Full clip payload for the detail / preview dialog, including untruncated text and OCR text.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClipDetail {
+    pub clip: Clip,
+    pub full_text: Option<String>,
+    pub ocr_text: Option<String>,
+}
+
+pub fn detail(conn: &Connection, id: i64) -> AppResult<Option<ClipDetail>> {
+    let Some(clip) = get(conn, id)? else { return Ok(None) };
+    let (full_text, ocr_text): (Option<String>, Option<String>) = conn.query_row(
+        "SELECT text, ocr_text FROM clips WHERE id = ?1",
+        [id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    Ok(Some(ClipDetail { clip, full_text, ocr_text }))
 }
 
 pub fn count(conn: &Connection) -> AppResult<i64> {
@@ -347,6 +404,40 @@ pub fn set_pinned_many(conn: &Connection, ids: &[i64], pinned: bool) -> AppResul
     for &id in ids { set_pinned(&tx, id, pinned)?; }
     tx.commit()?;
     Ok(())
+}
+
+/// Reads distinct normalized `source_exe` values from recent clips in display order
+/// (`created_at DESC, id DESC`, matching `clips::list` and `clips_recent`) without touching
+/// clip bodies, titles, or modifying rows.
+pub fn recent_source_exes(
+    conn: &Connection,
+    limit: usize,
+    scan_limit: usize,
+    mut normalize: impl FnMut(&str) -> Option<String>,
+) -> AppResult<Vec<String>> {
+    if limit == 0 || scan_limit == 0 {
+        return Ok(Vec::new());
+    }
+    let mut stmt = conn.prepare(
+        "SELECT source_exe FROM clips
+         WHERE source_exe IS NOT NULL AND source_exe != ''
+         ORDER BY created_at DESC, id DESC
+         LIMIT ?1",
+    )?;
+    let mut rows = stmt.query([scan_limit as i64])?;
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
+        let raw: String = row.get(0)?;
+        let Some(exe) = normalize(&raw) else { continue };
+        if seen.insert(crate::exclusions::exe_key(&exe)) {
+            out.push(exe);
+            if out.len() >= limit {
+                break;
+            }
+        }
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -463,7 +554,7 @@ mod tests {
     fn metadata_index_preserves_full_responses_nulls_duplicates_and_pages() {
         let c = metadata_fixture();
         let run = |query: &str, tab, pinned_only, limit, offset, expected: &[i64]| {
-            let q = ListQuery { query: Some(query.into()), tab, pinned_only, limit, offset };
+            let q = ListQuery { query: Some(query.into()), tab, pinned_only, limit, offset, ..Default::default() };
             let actual = list(&c, &q).unwrap();
             assert_eq!(actual.iter().map(|clip| clip.id).collect::<Vec<_>>(), expected, "{q:?}");
             // Preserve the pre-index predicate as an independent full-response oracle.
@@ -916,5 +1007,73 @@ mod tests {
         c.execute_batch("DROP TRIGGER reject_pin;").unwrap();
         set_pinned_many(&c, &[1, 2], true).unwrap();
         assert!(get(&c, 1).unwrap().unwrap().pinned && get(&c, 2).unwrap().unwrap().pinned);
+    }
+
+    #[test]
+    fn recent_source_exes_follows_display_order_uses_index_dedupes_unicode_and_is_read_only() {
+        let c = conn();
+        assert!(recent_source_exes(&c, 10, 100, |s| Some(s.to_string())).unwrap().is_empty());
+
+        for (hash, exe, at) in [
+            ("r1", Some("OldPasted.exe"), 10),
+            ("r2", None, 15),
+            ("r3", Some(""), 16),
+            ("r4", Some("Second.exe"), 20),
+            ("r5", Some("FIRST.EXE"), 20),
+            ("r6", Some("üapp.EXE"), 25),
+            ("r7", Some("Third.exe"), 30),
+            ("r8", Some("ÜApp.exe"), 35),
+        ] {
+            upsert(&c, &NewClip { source_exe: exe, ..text_clip(hash, at) }).unwrap();
+        }
+        // Pasting an old clip or recopying it updates last_used_at for retention, never display order.
+        mark_used(&c, 1, 100).unwrap();
+        upsert(&c, &NewClip { source_exe: Some("RecopiedOld.exe"), ..text_clip("r1", 110) }).unwrap();
+
+        let all = recent_source_exes(&c, 10, 100, |s| (!s.trim().is_empty()).then(|| s.to_string())).unwrap();
+        // Matches `clips::list` (`created_at DESC, id DESC`); same created_at (20) breaks ties by id DESC.
+        assert_eq!(all, vec!["ÜApp.exe", "Third.exe", "FIRST.EXE", "Second.exe", "RecopiedOld.exe"]);
+        assert_eq!(recent_source_exes(&c, 2, 100, |s| Some(s.to_string())).unwrap(), vec!["ÜApp.exe", "Third.exe"]);
+        assert!(recent_source_exes(&c, 0, 100, |s| Some(s.to_string())).unwrap().is_empty());
+        assert!(recent_source_exes(&c, 10, 0, |s| Some(s.to_string())).unwrap().is_empty());
+        assert_eq!(count(&c).unwrap(), 8);
+
+        let plan: Vec<String> = c
+            .prepare(
+                "EXPLAIN QUERY PLAN SELECT source_exe FROM clips
+                 WHERE source_exe IS NOT NULL AND source_exe != ''
+                 ORDER BY created_at DESC, id DESC LIMIT 100",
+            )
+            .unwrap()
+            .query_map([], |r| r.get(3))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert!(plan.iter().any(|line| line.contains("clips_recent")), "{plan:?}");
+        assert!(!plan.iter().any(|line| line.contains("TEMP B-TREE")), "{plan:?}");
+    }
+
+    #[test]
+    fn list_filters_by_tags_untagged_and_detail_returns_full_text() {
+        let c = conn();
+        let long_text = "가".repeat(600);
+        let c1 = upsert(&c, &NewClip { text: Some(&long_text), hash: "t1", at: 10, ..Default::default() }).unwrap().id;
+        let c2 = upsert(&c, &NewClip { text: Some("second"), hash: "t2", at: 20, ..Default::default() }).unwrap().id;
+        let c3 = upsert(&c, &NewClip { text: Some("untagged"), hash: "t3", at: 30, ..Default::default() }).unwrap().id;
+
+        let work = crate::db::tags::create(&c, "업무", Some("#2563eb"), 1).unwrap();
+        let refs = crate::db::tags::create(&c, "링크", Some("#059669"), 2).unwrap();
+        crate::db::tags::set_clip_tag(&c, c1, work.id, true, 100).unwrap();
+        crate::db::tags::set_clip_tag(&c, c2, refs.id, true, 101).unwrap();
+
+        let ids = |q: ListQuery| list(&c, &q).unwrap().into_iter().map(|x| x.id).collect::<Vec<_>>();
+        assert_eq!(ids(ListQuery { tag_ids: vec![work.id], limit: 20, ..Default::default() }), vec![c1]);
+        assert_eq!(ids(ListQuery { tag_ids: vec![work.id, refs.id], limit: 20, ..Default::default() }), vec![c2, c1]);
+        assert_eq!(ids(ListQuery { untagged_only: true, limit: 20, ..Default::default() }), vec![c3]);
+
+        let d = detail(&c, c1).unwrap().unwrap();
+        assert_eq!(d.clip.preview.as_deref().map(|s| s.chars().count()), Some(400));
+        assert_eq!(d.full_text.as_deref(), Some(long_text.as_str()));
+        assert_eq!(d.clip.tag_ids, vec![work.id]);
     }
 }

@@ -347,6 +347,17 @@ pub struct Content<'a> {
     pub blobs: &'a [String],
 }
 
+fn sync_note_blobs(tx: &Connection, id: i64, blobs: &[String]) -> AppResult<()> {
+    tx.execute("DELETE FROM note_blobs WHERE note_id = ?1", [id])?;
+    if !blobs.is_empty() {
+        let mut stmt = tx.prepare_cached("INSERT OR IGNORE INTO note_blobs (note_id, blob_hash) VALUES (?1, ?2)")?;
+        for hash in blobs {
+            stmt.execute(params![id, hash])?;
+        }
+    }
+    Ok(())
+}
+
 /// Saves editor content and the set of images it references (PRD F4-6, F4-12).
 /// Joins the caller's transaction if one is open (e.g. during import), otherwise opens its own.
 pub fn update_content(conn: &Connection, id: i64, c: &Content, at: i64) -> AppResult<()> {
@@ -356,11 +367,7 @@ pub fn update_content(conn: &Connection, id: i64, c: &Content, at: i64) -> AppRe
         "UPDATE notes SET doc = ?2, content_text = ?3, content_md = ?4, updated_at = ?5 WHERE id = ?1",
         params![id, c.doc, c.text, c.markdown, at],
     )?;
-    let blobs = c.blobs;
-    tx.execute("DELETE FROM note_blobs WHERE note_id = ?1", [id])?;
-    for hash in blobs {
-        tx.execute("INSERT OR IGNORE INTO note_blobs (note_id, blob_hash) VALUES (?1, ?2)", params![id, hash])?;
-    }
+    sync_note_blobs(tx, id, c.blobs)?;
     if let Some(own) = own_tx {
         own.commit()?;
     }
@@ -391,15 +398,27 @@ pub fn save_editor(conn: &mut Connection, id: i64, title: &str, c: &Content, at:
 
 /// Like [`save_editor`], but `None` keeps the stored title: the note window did not touch it, so
 /// its copy may be older than a rename made from the library.
+/// Updates content and optional title in a single statement so `notes_fts` is reindexed once
+/// and the previous multi-megabyte document is never read back just to verify existence.
 pub fn save_revision(conn: &mut Connection, id: i64, title: Option<&str>, c: &Content, at: i64) -> AppResult<()> {
     validate_content(c)?;
     let tx = conn.transaction()?;
-    let note = get(&tx, id)?.ok_or_else(|| crate::error::AppError::Other(crate::i18n::t("err.noteNotFound")))?;
-    if note.deleted_at.is_some() { return Err(crate::error::AppError::Other(crate::i18n::t("err.noteNotFound"))); }
-    update_content(&tx, id, c, at)?;
-    if let Some(title) = title {
-        patch(&tx, id, &Patch { title: Some(title.into()), ..Default::default() }, at)?;
+    let updated = match title {
+        Some(title) => tx.execute(
+            "UPDATE notes SET doc = ?2, content_text = ?3, content_md = ?4, title = ?5, updated_at = ?6
+             WHERE id = ?1 AND deleted_at IS NULL",
+            params![id, c.doc, c.text, c.markdown, clean_title(title), at],
+        )?,
+        None => tx.execute(
+            "UPDATE notes SET doc = ?2, content_text = ?3, content_md = ?4, updated_at = ?5
+             WHERE id = ?1 AND deleted_at IS NULL",
+            params![id, c.doc, c.text, c.markdown, at],
+        )?,
+    };
+    if updated == 0 {
+        return Err(crate::error::AppError::Other(crate::i18n::t("err.noteNotFound")));
     }
+    sync_note_blobs(&tx, id, c.blobs)?;
     tx.commit()?;
     Ok(())
 }
@@ -793,6 +812,7 @@ pub fn purge(conn: &Connection, id: i64) -> AppResult<()> {
 }
 
 /// Permanently deletes notes that have been in the trash since before `cutoff` (PRD F4-11).
+#[cfg(test)]
 pub fn purge_trash_before(conn: &Connection, cutoff: i64) -> AppResult<usize> {
     Ok(conn.execute("DELETE FROM notes WHERE deleted_at IS NOT NULL AND deleted_at < ?1", [cutoff])?)
 }
@@ -1243,5 +1263,49 @@ mod tests {
         legacy.execute_batch("CREATE TABLE notes(bg_hash TEXT);").unwrap();
         legacy.execute("INSERT INTO notes VALUES (?1)", [&selected.hash]).unwrap();
         assert_eq!(background_blobs(&legacy).unwrap(), [selected.hash].into());
+    }
+
+    #[test]
+    fn save_revision_updates_note_in_one_statement_and_keeps_fts_and_guards_equivalent() {
+        let mut c = conn();
+        c.execute_batch(
+            "CREATE TABLE note_updates (n INTEGER NOT NULL);
+             INSERT INTO note_updates VALUES (0);
+             CREATE TRIGGER count_note_updates AFTER UPDATE OF title, content_text ON notes
+             BEGIN UPDATE note_updates SET n = n + 1; END;",
+        ).unwrap();
+        let note = create(&c, &NewNote { title: "원래 제목", at: 1, ..Default::default() }).unwrap();
+        let hash = "c".repeat(64);
+        let doc = serde_json::json!({
+            "type": "doc",
+            "content": [
+                { "type": "paragraph", "content": [{ "type": "text", "text": "합성 동기화 본문" }] },
+                { "type": "image", "attrs": { "src": format!("http://mmblob.localhost/orig/{hash}") } }
+            ]
+        }).to_string();
+        let blobs = vec![hash.clone()];
+        let content = Content { doc: &doc, text: "합성 동기화 본문", markdown: "합성 동기화 본문", blobs: &blobs };
+
+        save_revision(&mut c, note.id, Some("  새 제목  "), &content, 50).unwrap();
+        let updates: i64 = c.query_row("SELECT n FROM note_updates", [], |r| r.get(0)).unwrap();
+        assert_eq!(updates, 1, "title and content must commit in a single UPDATE so FTS runs once");
+        let saved = get(&c, note.id).unwrap().unwrap();
+        assert_eq!((saved.title.as_str(), saved.content_text.as_str(), saved.updated_at), ("새 제목", "합성 동기화 본문", 50));
+        assert_eq!(saved.images, vec![hash]);
+        assert_eq!(c.query_row("SELECT count(*) FROM notes_fts WHERE notes_fts MATCH '\"새 제목\"'", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
+        assert_eq!(c.query_row("SELECT count(*) FROM notes_fts WHERE notes_fts MATCH '\"합성 동기화\"'", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
+
+        // Omitting title preserves the stored title.
+        let empty = Content { doc: EMPTY_DOC, text: "수정됨", markdown: "수정됨", blobs: &[] };
+        save_revision(&mut c, note.id, None, &empty, 60).unwrap();
+        let kept = get(&c, note.id).unwrap().unwrap();
+        assert_eq!((kept.title.as_str(), kept.content_text.as_str(), kept.updated_at), ("새 제목", "수정됨", 60));
+        assert!(kept.images.is_empty());
+
+        // Trashed and nonexistent notes are rejected identically without mutating rows.
+        trash(&c, note.id, 70).unwrap();
+        assert!(save_revision(&mut c, note.id, Some("거부"), &empty, 80).is_err());
+        assert!(save_revision(&mut c, note.id + 999, Some("거부"), &empty, 80).is_err());
+        c.execute("INSERT INTO notes_fts(notes_fts, rank) VALUES ('integrity-check', 1)", []).unwrap();
     }
 }

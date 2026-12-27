@@ -140,7 +140,464 @@ fn preflight_export_limits(conn: &Connection, max_items: i64, max_bytes: i64) ->
     Ok(())
 }
 
-pub(crate) fn document_images(doc: &str) -> AppResult<BTreeSet<String>> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DocNodeKind {
+    Doc,
+    Paragraph,
+    Heading,
+    Text,
+    Blockquote,
+    CodeBlock,
+    BulletList,
+    OrderedList,
+    ListItem,
+    TaskList,
+    TaskItem,
+    HardBreak,
+    HorizontalRule,
+    Image,
+}
+
+impl DocNodeKind {
+    fn parse(kind: &str) -> Option<Self> {
+        match kind {
+            "doc" => Some(Self::Doc),
+            "paragraph" => Some(Self::Paragraph),
+            "heading" => Some(Self::Heading),
+            "text" => Some(Self::Text),
+            "blockquote" => Some(Self::Blockquote),
+            "codeBlock" => Some(Self::CodeBlock),
+            "bulletList" => Some(Self::BulletList),
+            "orderedList" => Some(Self::OrderedList),
+            "listItem" => Some(Self::ListItem),
+            "taskList" => Some(Self::TaskList),
+            "taskItem" => Some(Self::TaskItem),
+            "hardBreak" => Some(Self::HardBreak),
+            "horizontalRule" => Some(Self::HorizontalRule),
+            "image" => Some(Self::Image),
+            _ => None,
+        }
+    }
+
+    fn is_block(self) -> bool {
+        matches!(
+            self,
+            Self::Paragraph
+                | Self::Heading
+                | Self::Blockquote
+                | Self::CodeBlock
+                | Self::BulletList
+                | Self::OrderedList
+                | Self::TaskList
+                | Self::HorizontalRule
+                | Self::Image
+        )
+    }
+
+    fn is_leaf(self) -> bool {
+        matches!(self, Self::Text | Self::Image | Self::HardBreak | Self::HorizontalRule)
+    }
+
+    fn requires_content(self) -> bool {
+        matches!(
+            self,
+            Self::Doc
+                | Self::Blockquote
+                | Self::BulletList
+                | Self::OrderedList
+                | Self::TaskList
+                | Self::ListItem
+                | Self::TaskItem
+        )
+    }
+
+    fn allows_child(self, index: usize, child: Self) -> bool {
+        match self {
+            Self::Doc | Self::Blockquote => child.is_block(),
+            Self::Paragraph | Self::Heading => matches!(child, Self::Text | Self::HardBreak),
+            Self::CodeBlock => child == Self::Text,
+            Self::BulletList | Self::OrderedList => child == Self::ListItem,
+            Self::TaskList => child == Self::TaskItem,
+            Self::ListItem | Self::TaskItem => {
+                if index == 0 {
+                    child == Self::Paragraph
+                } else {
+                    child.is_block()
+                }
+            }
+            _ => false,
+        }
+    }
+}
+
+fn is_supported_mark(mark: &str) -> bool {
+    matches!(
+        mark,
+        "bold" | "italic" | "strike" | "code" | "underline" | "link" | "textStyle" | "highlight"
+    )
+}
+
+#[derive(Default)]
+struct DocScanState {
+    count: usize,
+    images: BTreeSet<String>,
+    duplicate_content: bool,
+}
+
+enum RawKind {
+    Valid(DocNodeKind),
+    Unsupported,
+    NotString,
+}
+
+struct StrOrInvalid;
+impl<'de> serde::de::DeserializeSeed<'de> for StrOrInvalid {
+    type Value = Option<String>;
+    fn deserialize<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = Option<String>;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { f.write_str("any JSON value") }
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> { Ok(Some(v.to_owned())) }
+            fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Self::Value, E> { Ok(Some(v)) }
+            fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> { Ok(None) }
+            fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> { Ok(None) }
+            fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> { Ok(None) }
+            fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> { Ok(None) }
+            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> { Ok(None) }
+            fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> { Ok(None) }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(None)
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                while map.next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?.is_some() {}
+                Ok(None)
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+struct RawKindSeed;
+impl<'de> serde::de::DeserializeSeed<'de> for RawKindSeed {
+    type Value = RawKind;
+    fn deserialize<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = RawKind;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { f.write_str("node type") }
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(DocNodeKind::parse(v).map_or(RawKind::Unsupported, RawKind::Valid))
+            }
+            fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> { Ok(RawKind::NotString) }
+            fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> { Ok(RawKind::NotString) }
+            fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> { Ok(RawKind::NotString) }
+            fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> { Ok(RawKind::NotString) }
+            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> { Ok(RawKind::NotString) }
+            fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> { Ok(RawKind::NotString) }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(RawKind::NotString)
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                while map.next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?.is_some() {}
+                Ok(RawKind::NotString)
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+struct NonEmptyTextSeed;
+impl<'de> serde::de::DeserializeSeed<'de> for NonEmptyTextSeed {
+    type Value = bool;
+    fn deserialize<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = bool;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { f.write_str("text value") }
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> { Ok(!v.is_empty()) }
+            fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> { Ok(false) }
+            fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> { Ok(false) }
+            fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> { Ok(false) }
+            fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> { Ok(false) }
+            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> { Ok(false) }
+            fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> { Ok(false) }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(false)
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                while map.next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?.is_some() {}
+                Ok(false)
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+struct AttrsSeed;
+impl<'de> serde::de::DeserializeSeed<'de> for AttrsSeed {
+    type Value = Option<String>;
+    fn deserialize<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = Option<String>;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { f.write_str("node attributes object") }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut src = None;
+                while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                    if key == "src" {
+                        src = map.next_value_seed(StrOrInvalid)?;
+                    } else {
+                        map.next_value::<serde::de::IgnoredAny>()?;
+                    }
+                }
+                Ok(src)
+            }
+        }
+        deserializer.deserialize_map(V)
+    }
+}
+
+struct MarkSeed;
+impl<'de> serde::de::DeserializeSeed<'de> for MarkSeed {
+    type Value = ();
+    fn deserialize<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = ();
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { f.write_str("mark object") }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut valid_mark: Option<bool> = None;
+                while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                    if key == "type" {
+                        valid_mark = map.next_value_seed(MarkTypeSeed)?;
+                    } else {
+                        map.next_value::<serde::de::IgnoredAny>()?;
+                    }
+                }
+                match valid_mark {
+                    Some(true) => Ok(()),
+                    Some(false) => Err(serde::de::Error::custom("unsupported mark")),
+                    None => Err(serde::de::Error::custom("mark type")),
+                }
+            }
+        }
+        deserializer.deserialize_map(V)
+    }
+}
+
+struct MarkTypeSeed;
+impl<'de> serde::de::DeserializeSeed<'de> for MarkTypeSeed {
+    type Value = Option<bool>;
+    fn deserialize<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = Option<bool>;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { f.write_str("mark type string") }
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> { Ok(Some(is_supported_mark(v))) }
+            fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> { Ok(None) }
+            fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> { Ok(None) }
+            fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> { Ok(None) }
+            fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> { Ok(None) }
+            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> { Ok(None) }
+            fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> { Ok(None) }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(None)
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                while map.next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?.is_some() {}
+                Ok(None)
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+struct MarksSeed;
+impl<'de> serde::de::DeserializeSeed<'de> for MarksSeed {
+    type Value = ();
+    fn deserialize<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = ();
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { f.write_str("marks array") }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element_seed(MarkSeed)?.is_some() {}
+                Ok(())
+            }
+        }
+        deserializer.deserialize_seq(V)
+    }
+}
+
+struct ChildrenSeed<'a> {
+    state: &'a mut DocScanState,
+    depth: usize,
+    known_parent: Option<DocNodeKind>,
+}
+
+enum ScannedChildren {
+    Checked { count: usize },
+    Deferred(Vec<DocNodeKind>),
+}
+
+impl<'de> serde::de::DeserializeSeed<'de> for ChildrenSeed<'_> {
+    type Value = ScannedChildren;
+    fn deserialize<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        struct V<'a> { state: &'a mut DocScanState, depth: usize, known_parent: Option<DocNodeKind> }
+        impl<'de> serde::de::Visitor<'de> for V<'_> {
+            type Value = ScannedChildren;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { f.write_str("node content array") }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                if let Some(parent) = self.known_parent {
+                    let mut count = 0usize;
+                    while let Some(child_kind) = seq.next_element_seed(NodeSeed { state: self.state, depth: self.depth })? {
+                        if parent.is_leaf() {
+                            return Err(serde::de::Error::custom("leaf node content"));
+                        }
+                        if !parent.allows_child(count, child_kind) {
+                            return Err(serde::de::Error::custom("document parent/child structure"));
+                        }
+                        count += 1;
+                    }
+                    Ok(ScannedChildren::Checked { count })
+                } else {
+                    let mut kinds = Vec::new();
+                    while let Some(child_kind) = seq.next_element_seed(NodeSeed { state: self.state, depth: self.depth })? {
+                        kinds.push(child_kind);
+                    }
+                    Ok(ScannedChildren::Deferred(kinds))
+                }
+            }
+        }
+        deserializer.deserialize_seq(V { state: self.state, depth: self.depth, known_parent: self.known_parent })
+    }
+}
+
+struct NodeSeed<'a> {
+    state: &'a mut DocScanState,
+    depth: usize,
+}
+
+impl<'de> serde::de::DeserializeSeed<'de> for NodeSeed<'_> {
+    type Value = DocNodeKind;
+    fn deserialize<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        struct V<'a> { state: &'a mut DocScanState, depth: usize }
+        impl<'de> serde::de::Visitor<'de> for V<'_> {
+            type Value = DocNodeKind;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { f.write_str("document node object") }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                self.state.count += 1;
+                if self.depth > MAX_DOC_DEPTH || self.state.count > MAX_DOC_NODES {
+                    return Err(serde::de::Error::custom("document nesting or node budget"));
+                }
+                let mut kind: Option<RawKind> = None;
+                let mut kind_changed_after_content = false;
+                let mut has_nonempty_text = false;
+                let mut image_src: Option<String> = None;
+                let mut children: Option<ScannedChildren> = None;
+                while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                    match key.as_ref() {
+                        "type" => {
+                            let parsed = map.next_value_seed(RawKindSeed)?;
+                            if children.is_some() {
+                                kind_changed_after_content = true;
+                            }
+                            kind = Some(parsed);
+                        }
+                        "text" => {
+                            has_nonempty_text = map.next_value_seed(NonEmptyTextSeed)?;
+                        }
+                        "attrs" => {
+                            image_src = map.next_value_seed(AttrsSeed)?;
+                        }
+                        "content" => {
+                            if children.is_some() {
+                                // Duplicate `content` key in a single object: fall back to DOM semantics (last-wins).
+                                self.state.duplicate_content = true;
+                                map.next_value::<serde::de::IgnoredAny>()?;
+                            } else {
+                                let known_parent = match kind {
+                                    Some(RawKind::Valid(k)) => Some(k),
+                                    _ => None,
+                                };
+                                children = Some(map.next_value_seed(ChildrenSeed {
+                                    state: self.state,
+                                    depth: self.depth + 1,
+                                    known_parent,
+                                })?);
+                            }
+                        }
+                        "marks" => {
+                            map.next_value_seed(MarksSeed)?;
+                        }
+                        _ => {
+                            map.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                if self.state.duplicate_content {
+                    return Ok(DocNodeKind::Doc);
+                }
+                let node_kind = match kind {
+                    Some(RawKind::Valid(k)) => k,
+                    Some(RawKind::Unsupported) => return Err(serde::de::Error::custom("unsupported document node")),
+                    Some(RawKind::NotString) | None => return Err(serde::de::Error::custom("document node")),
+                };
+                if self.depth == 0 {
+                    if node_kind != DocNodeKind::Doc {
+                        return Err(serde::de::Error::custom("document root"));
+                    }
+                } else if node_kind == DocNodeKind::Doc {
+                    return Err(serde::de::Error::custom("nested document root"));
+                }
+                if node_kind == DocNodeKind::Text && !has_nonempty_text {
+                    return Err(serde::de::Error::custom("text node"));
+                }
+                if node_kind == DocNodeKind::Image {
+                    let src = image_src.as_deref().ok_or_else(|| serde::de::Error::custom("image source"))?;
+                    let hash = blob_hash_of(src).ok_or_else(|| serde::de::Error::custom("non-local image source"))?;
+                    self.state.images.insert(hash.to_string());
+                }
+                if kind_changed_after_content
+                    && let Some(ScannedChildren::Checked { .. }) = &children
+                {
+                    // Rare duplicate `type` after `content` was already checked against an earlier `type`.
+                    self.state.duplicate_content = true;
+                    return Ok(node_kind);
+                }
+                let child_count = match children {
+                    None => 0,
+                    Some(ScannedChildren::Checked { count }) => count,
+                    Some(ScannedChildren::Deferred(kinds)) => {
+                        if node_kind.is_leaf() && !kinds.is_empty() {
+                            return Err(serde::de::Error::custom("leaf node content"));
+                        }
+                        for (index, child_kind) in kinds.iter().copied().enumerate() {
+                            if !node_kind.allows_child(index, child_kind) {
+                                return Err(serde::de::Error::custom("document parent/child structure"));
+                            }
+                        }
+                        kinds.len()
+                    }
+                };
+                if node_kind.requires_content() && child_count == 0 {
+                    return Err(serde::de::Error::custom("empty structural node"));
+                }
+                Ok(node_kind)
+            }
+        }
+        deserializer.deserialize_map(V { state: self.state, depth: self.depth })
+    }
+}
+
+/// Reference DOM-based validator used as an exact last-wins fallback only when an input
+/// contains duplicate JSON keys (`content` or `type` after `content`), and as a test oracle.
+fn document_images_dom(doc: &str) -> AppResult<BTreeSet<String>> {
     if doc.len() > MAX_DOC_BYTES { return Err(invalid("document exceeds 4 MiB")); }
     let value: serde_json::Value = serde_json::from_str(doc)?;
     if value.get("type").and_then(|v| v.as_str()) != Some("doc") { return Err(invalid("document root")); }
@@ -151,47 +608,63 @@ pub(crate) fn document_images(doc: &str) -> AppResult<BTreeSet<String>> {
         count += 1;
         if depth > MAX_DOC_DEPTH || count > MAX_DOC_NODES { return Err(invalid("document nesting or node budget")); }
         let kind = node.get("type").and_then(|v| v.as_str()).ok_or_else(|| invalid("document node"))?;
-        if !["doc", "paragraph", "heading", "text", "blockquote", "codeBlock", "bulletList", "orderedList", "listItem", "taskList", "taskItem", "hardBreak", "horizontalRule", "image"].contains(&kind) {
-            return Err(invalid("unsupported document node"));
-        }
-        if kind == "doc" && depth != 0 { return Err(invalid("nested document root")); }
-        if kind == "text" && !node.get("text").and_then(|v| v.as_str()).is_some_and(|s| !s.is_empty()) { return Err(invalid("text node")); }
+        let Some(node_kind) = DocNodeKind::parse(kind) else { return Err(invalid("unsupported document node")); };
+        if node_kind == DocNodeKind::Doc && depth != 0 { return Err(invalid("nested document root")); }
+        if node_kind == DocNodeKind::Text && !node.get("text").and_then(|v| v.as_str()).is_some_and(|s| !s.is_empty()) { return Err(invalid("text node")); }
         if node.get("attrs").is_some_and(|v| !v.is_object()) { return Err(invalid("node attributes")); }
-        if kind == "image" {
+        if node_kind == DocNodeKind::Image {
             let src = node.get("attrs").and_then(|v| v.get("src")).and_then(|v| v.as_str()).ok_or_else(|| invalid("image source"))?;
             images.insert(blob_hash_of(src).ok_or_else(|| invalid("non-local image source"))?.to_string());
         }
         if let Some(content) = node.get("content") {
             let children = content.as_array().ok_or_else(|| invalid("node content"))?;
-            if ["text", "image", "hardBreak", "horizontalRule"].contains(&kind) && !children.is_empty() { return Err(invalid("leaf node content")); }
+            if node_kind.is_leaf() && !children.is_empty() { return Err(invalid("leaf node content")); }
             for (index, child) in children.iter().enumerate() {
                 let child_kind = child.get("type").and_then(|v| v.as_str()).ok_or_else(|| invalid("child node"))?;
-                let block = ["paragraph", "heading", "blockquote", "codeBlock", "bulletList", "orderedList", "taskList", "horizontalRule", "image"].contains(&child_kind);
-                let allowed = match kind {
-                    "doc" | "blockquote" => block,
-                    "paragraph" | "heading" => ["text", "hardBreak"].contains(&child_kind),
-                    "codeBlock" => child_kind == "text",
-                    "bulletList" | "orderedList" => child_kind == "listItem",
-                    "taskList" => child_kind == "taskItem",
-                    "listItem" | "taskItem" => if index == 0 { child_kind == "paragraph" } else { block },
-                    _ => false,
-                };
-                if !allowed { return Err(invalid("document parent/child structure")); }
+                let Some(parsed_child) = DocNodeKind::parse(child_kind) else { return Err(invalid("unsupported document node")); };
+                if !node_kind.allows_child(index, parsed_child) { return Err(invalid("document parent/child structure")); }
                 pending.push((child, depth + 1));
             }
         }
-        if ["doc", "blockquote", "bulletList", "orderedList", "taskList", "listItem", "taskItem"].contains(&kind)
+        if node_kind.requires_content()
             && node.get("content").and_then(|v| v.as_array()).is_none_or(|v| v.is_empty()) {
             return Err(invalid("empty structural node"));
         }
         if let Some(marks) = node.get("marks") {
             for mark in marks.as_array().ok_or_else(|| invalid("node marks"))? {
                 let mark = mark.get("type").and_then(|v| v.as_str()).ok_or_else(|| invalid("mark type"))?;
-                if !["bold", "italic", "strike", "code", "underline", "link", "textStyle", "highlight"].contains(&mark) { return Err(invalid("unsupported mark")); }
+                if !is_supported_mark(mark) { return Err(invalid("unsupported mark")); }
             }
         }
     }
     Ok(images)
+}
+
+/// Validates a TipTap document JSON and extracts its local image blob hashes in a single
+/// streaming pass without building a `serde_json::Value` DOM tree.
+pub(crate) fn document_images(doc: &str) -> AppResult<BTreeSet<String>> {
+    if doc.len() > MAX_DOC_BYTES { return Err(invalid("document exceeds 4 MiB")); }
+    let mut state = DocScanState::default();
+    let mut deserializer = serde_json::Deserializer::from_str(doc);
+    let result = serde::de::DeserializeSeed::deserialize(
+        NodeSeed { state: &mut state, depth: 0 },
+        &mut deserializer,
+    );
+    match result {
+        Ok(_) => {
+            deserializer.end()?;
+            if state.duplicate_content {
+                return document_images_dom(doc);
+            }
+            Ok(state.images)
+        }
+        Err(err) => {
+            if state.duplicate_content {
+                return document_images_dom(doc);
+            }
+            Err(AppError::Json(err))
+        }
+    }
 }
 
 /// Normalize the historical empty-object placeholder, then validate before any file/DB writes.
@@ -1706,6 +2179,56 @@ mod tests {
         assert!(check_archive_budget(MAX_ARCHIVE_ENTRIES, MAX_ARCHIVE_BYTES).is_ok());
         assert!(check_archive_budget(MAX_ARCHIVE_ENTRIES + 1, 0).is_err());
         assert!(check_archive_budget(1, MAX_ARCHIVE_BYTES + 1).is_err());
+    }
+
+    #[test]
+    fn streaming_document_images_matches_dom_oracle_on_valid_and_invalid_inputs() {
+        let h1 = "a".repeat(64);
+        let h2 = "b".repeat(64);
+        let cases = [
+            // Normal valid document with marks, task list, code block, hardBreak, horizontalRule, images
+            serde_json::json!({
+                "type": "doc",
+                "content": [
+                    { "type": "heading", "attrs": { "level": 2 }, "content": [{ "type": "text", "text": "제목", "marks": [{ "type": "bold" }, { "type": "textStyle", "attrs": { "color": "#1a73e8" } }] }] },
+                    { "type": "paragraph", "content": [{ "type": "text", "text": "본문", "marks": [{ "type": "link", "attrs": { "href": "https://shrimpdev.win" } }] }, { "type": "hardBreak" }, { "type": "text", "text": "줄바꿈" }] },
+                    { "type": "codeBlock", "content": [{ "type": "text", "text": "fn main() {}" }] },
+                    { "type": "taskList", "content": [{ "type": "taskItem", "attrs": { "checked": true }, "content": [{ "type": "paragraph", "content": [{ "type": "text", "text": "할 일" }] }, { "type": "image", "attrs": { "src": format!("http://mmblob.localhost/orig/{h1}") } }] }] },
+                    { "type": "horizontalRule" },
+                    { "type": "image", "attrs": { "src": format!("http://mmblob.localhost/preview/{h2}"), "alt": "img" } }
+                ]
+            }).to_string(),
+            // Reversed key order: content and attrs before type
+            format!(r#"{{"content":[{{"attrs":{{"src":"http://mmblob.localhost/orig/{h1}"}},"type":"image"}},{{"content":[{{"text":"ok","type":"text"}}],"type":"paragraph"}}],"type":"doc"}}"#),
+            // Leaf node with empty content array
+            format!(r#"{{"type":"doc","content":[{{"type":"image","content":[],"attrs":{{"src":"http://mmblob.localhost/orig/{h1}"}}}}]}}"#),
+            // Duplicate keys (last-wins DOM fallback)
+            format!(r#"{{"type":"doc","content":[{{"type":"image","attrs":{{"src":"http://mmblob.localhost/orig/{h1}"}}}}],"content":[{{"type":"paragraph"}}]}}"#),
+            format!(r#"{{"type":"doc","content":[{{"type":"paragraph","content":[{{"type":"text","text":"x"}}]}}],"type":"doc"}}"#),
+            // Invalid cases
+            "{}".into(),
+            "[]".into(),
+            r#"{"type":"paragraph"}"#.into(),
+            r#"{"type":"doc","content":[]}"#.into(),
+            r#"{"type":"doc","content":[{"type":"doc","content":[{"type":"paragraph"}]}]}"#.into(),
+            r#"{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":""}]}]}"#.into(),
+            r#"{"type":"doc","content":[{"type":"paragraph","attrs":null}]}"#.into(),
+            r#"{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"x","marks":[{"type":"evil"}]}]}]}"#.into(),
+            r#"{"type":"doc","content":[{"type":"listItem","content":[{"type":"paragraph"}]}]}"#.into(),
+            r#"{"type":"doc","content":[{"type":"bulletList","content":[{"type":"listItem","content":[{"type":"horizontalRule"}]}]}]}"#.into(),
+            format!(r#"{{"type":"doc","content":[{{"type":"image","attrs":{{"src":"http://mmblob.localhost/orig/{h1}"}},"content":[{{"type":"paragraph"}}]}}]}}"#),
+            r#"{"type":"doc","content":[{"type":"image","attrs":{"src":"https://evil.example/a.png"}}]}"#.into(),
+            r#"{"type":"doc","content":[{"type":"paragraph"}]} trailing"#.into(),
+        ];
+        for (idx, doc) in cases.iter().enumerate() {
+            let expected = document_images_dom(doc);
+            let actual = document_images(doc);
+            match (&expected, &actual) {
+                (Ok(e), Ok(a)) => assert_eq!(a, e, "case {idx}: {doc}"),
+                (Err(_), Err(_)) => {}
+                _ => panic!("case {idx} mismatch: expected={expected:?}, actual={actual:?}, doc={doc}"),
+            }
+        }
     }
 
     #[test]

@@ -4,6 +4,8 @@ import { useTheme } from "./lib/theme";
 
 // Each window loads its own UI; note windows do not parse the clipboard gallery.
 const Flyout = lazy(() => import("./flyout/Flyout"));
+const TagPanel = lazy(() => import("./flyout/TagPanel"));
+const BulkPanel = lazy(() => import("./flyout/BulkPanel"));
 const Note = lazy(() => import("./note/Note"));
 const NotePanel = lazy(() => import("./note/NotePanel"));
 const Library = lazy(() => import("./library/Library"));
@@ -12,6 +14,8 @@ const Welcome = lazy(() => import("./welcome/Welcome"));
 
 function View({ label, themeVersion }: { label: string; themeVersion: number }) {
   if (label === "flyout") return <Flyout />;
+  if (label === "tagpanel") return <TagPanel themeVersion={themeVersion} />;
+  if (label === "bulkpanel") return <BulkPanel themeVersion={themeVersion} />;
   if (label === "library") return <Library />;
   if (label === "settings") return <Settings />;
   if (label === "welcome") return <Welcome />;

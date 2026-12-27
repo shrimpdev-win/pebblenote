@@ -11,6 +11,7 @@ mod items;
 mod diagnostics;
 mod drafts;
 mod error;
+mod exclusions;
 mod export;
 mod flyout;
 mod housekeeping;
@@ -34,6 +35,7 @@ mod state;
 mod stickies;
 mod storage;
 mod storage_usage;
+mod tag_panel;
 mod tray;
 mod webview_memory;
 mod native_activity;
@@ -120,6 +122,22 @@ pub fn run() {
                 commands::clip_paste,
                 commands::clip_pin,
                 commands::clip_delete,
+                commands::clip_detail,
+                commands::tags_list,
+                commands::tag_create,
+                commands::tag_update,
+                commands::tag_delete,
+                commands::clip_tag_toggle,
+                commands::clips_tag_many,
+                tag_panel::tag_panel_toggle,
+                tag_panel::tag_panel_fit,
+                tag_panel::tag_panel_close,
+                tag_panel::tag_panel_get_filter,
+                tag_panel::tag_panel_set_filter,
+                tag_panel::bulk_panel_sync,
+                tag_panel::bulk_panel_get_state,
+                tag_panel::bulk_panel_fit,
+                tag_panel::bulk_panel_action,
                 bulk::clips_pin_many,
                 bulk::notes_bulk,
                 bulk::notes_trash_ids,
@@ -164,6 +182,11 @@ pub fn run() {
                 commands::note_restore,
                 commands::note_purge,
                 commands::settings_get_all,
+                exclusions::list_exclusion_candidates,
+                exclusions::pick_excluded_app,
+                exclusions::set_app_exclusion,
+                exclusions::upsert_app_rule,
+                exclusions::remove_app_rule,
                 commands::autostart_refresh,
                 commands::autostart_set,
                 commands::onboarding_finish,
@@ -184,6 +207,7 @@ pub fn run() {
                 commands::data_open_folder,
                 commands::data_open_logs,
             commands::open_licenses,
+                commands::open_update_page,
                 commands::diagnostics_copy,
                 commands::data_storage_usage,
                 commands::data_backup,
@@ -291,6 +315,8 @@ pub(crate) fn apply_language(app: &tauri::AppHandle) {
             panels::LIBRARY => "title.library",
             panels::SETTINGS => "title.settings",
             panels::WELCOME => "title.welcome",
+            tag_panel::LABEL => "title.tagPanel",
+            tag_panel::BULK_LABEL => "title.bulkPanel",
             l if l.starts_with("note-") => "title.note",
             _ => continue,
         };

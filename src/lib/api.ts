@@ -44,6 +44,41 @@ export interface Clip {
   lastUsedAt: number;
   /** HTML formatting is stored, so "paste as plain text" differs from a normal paste. */
   hasHtml: boolean;
+  /** Tag IDs assigned to this clip in tag display order. */
+  tagIds?: number[];
+}
+
+export interface Tag {
+  id: number;
+  name: string;
+  color: string;
+  sortOrder: number;
+  clipCount: number;
+}
+
+export interface TagFilter {
+  tagIds: number[];
+  untaggedOnly: boolean;
+}
+
+export interface BulkPanelState {
+  active: boolean;
+  count: number;
+  available: number;
+  busy: boolean;
+  selectedIds: number[];
+}
+
+export interface AppRule {
+  exe: string;
+  exclude: boolean;
+  autoTagIds: number[];
+}
+
+export interface ClipDetail {
+  clip: Clip;
+  fullText: string | null;
+  ocrText: string | null;
 }
 
 export interface ClipStats {
@@ -131,15 +166,50 @@ export interface Page<T> {
 export type NoteSummary = Omit<Note, "doc" | "contentMd"> & { imageCount: number };
 
 export const api = {
-  clipsList: (query: string, tab: Tab, offset: number, limit = PAGE_SIZE, pinnedOnly = false) =>
-    invoke<Clip[]>("clips_list", { query: { query, tab, offset, limit, pinnedOnly } }),
-  clipsPage: async (query: string, tab: Tab, offset: number, requested = PAGE_SIZE, pinnedOnly = false): Promise<Page<Clip>> => {
+  clipsList: (query: string, tab: Tab, offset: number, limit = PAGE_SIZE, pinnedOnly = false, tagFilter?: TagFilter) => {
+    const payload: Record<string, unknown> = { query, tab, offset, limit, pinnedOnly };
+    if (tagFilter?.untaggedOnly) payload.untaggedOnly = true;
+    else if (tagFilter?.tagIds.length) payload.tagIds = tagFilter.tagIds;
+    return invoke<Clip[]>("clips_list", { query: payload });
+  },
+  clipsPage: async (query: string, tab: Tab, offset: number, requested = PAGE_SIZE, pinnedOnly = false, tagFilter?: TagFilter): Promise<Page<Clip>> => {
     // The server caps lists at 1,000. Reserve one row for an explicit continuation probe.
     const limit = Math.max(1, Math.min(999, requested));
-    const rows = await invoke<Clip[]>("clips_list", { query: { query, tab, offset, limit: limit + 1, pinnedOnly } });
+    const payload: Record<string, unknown> = { query, tab, offset, limit: limit + 1, pinnedOnly };
+    if (tagFilter?.untaggedOnly) payload.untaggedOnly = true;
+    else if (tagFilter?.tagIds.length) payload.tagIds = tagFilter.tagIds;
+    const rows = await invoke<Clip[]>("clips_list", { query: payload });
     return { items: rows.slice(0, limit), nextOffset: rows.length > limit ? offset + limit : null };
   },
   clipsStats: () => invoke<ClipStats>("clips_stats"),
+  clipDetail: (id: number) => invoke<ClipDetail>("clip_detail", { id }),
+  tagsList: () => invoke<Tag[]>("tags_list"),
+  tagCreate: (name: string, color?: string) => invoke<Tag>("tag_create", { name, color: color ?? null }),
+  tagUpdate: (id: number, patch: { name?: string; color?: string }) =>
+    invoke<Tag>("tag_update", { id, name: patch.name ?? null, color: patch.color ?? null }),
+  tagDelete: (id: number) => invoke<boolean>("tag_delete", { id }),
+  clipTagToggle: (clipId: number, tagId: number, assigned: boolean) =>
+    invoke<Clip | null>("clip_tag_toggle", { clipId, tagId, assigned }),
+  clipsTagMany: (clipIds: number[], tagId: number, assigned: boolean) =>
+    invoke<number>("clips_tag_many", { clipIds, tagId, assigned }),
+  tagPanelToggle: (open?: boolean) => invoke<boolean>("tag_panel_toggle", { open: open ?? null }),
+  tagPanelFit: (width: number, height: number) => invoke<void>("tag_panel_fit", { width, height }),
+  tagPanelClose: () => invoke<void>("tag_panel_close"),
+  tagPanelGetFilter: () => invoke<TagFilter>("tag_panel_get_filter"),
+  tagPanelSetFilter: (filter: TagFilter) => invoke<TagFilter>("tag_panel_set_filter", { filter }),
+  bulkPanelSync: (bulk: BulkPanelState) => invoke<boolean>("bulk_panel_sync", { bulk }),
+  bulkPanelGetState: () => invoke<BulkPanelState>("bulk_panel_get_state"),
+  bulkPanelFit: (width: number, height: number) => invoke<void>("bulk_panel_fit", { width, height }),
+  bulkPanelAction: (
+    action: string,
+    extra?: { tagId?: number; assigned?: boolean; tagName?: string },
+  ) =>
+    invoke<void>("bulk_panel_action", {
+      action,
+      tagId: extra?.tagId ?? null,
+      assigned: extra?.assigned ?? null,
+      tagName: extra?.tagName ?? null,
+    }),
   clipCopy: (id: number) => invoke<void>("clip_copy", { id }),
   clipCopyPath: (id: number) => invoke<void>("clip_copy_path", { id }),
   clipCopyImageText: (id: number) => invoke<void>("clip_copy_image_text", { id }),
@@ -246,6 +316,7 @@ export interface AppSettings extends AutostartStatus {
   maxItems: number;
   captureImages: boolean;
   excludedApps: string[];
+  appRules?: AppRule[];
   /** Optional clipboard-only overrides; empty/null fields use the theme defaults. */
   clipboardColors?: ClipboardColors;
   /** Clipboard filter labels; old settings keep text labels. */
@@ -259,10 +330,20 @@ export interface AppSettings extends AutostartStatus {
   customAppIcon?: string | null;
 }
 
-export type AppSettingsPatch = Partial<Omit<AppSettings, "autostartError" | "autostartBusy" | "autostartRevision">> & {
+export type AppSettingsPatch = Partial<Omit<AppSettings, "autostartError" | "autostartBusy" | "autostartRevision" | "excludedApps" | "appRules">> & {
   clearDefaultNoteBg?: boolean;
   clearCustomAppIcon?: boolean;
 };
+
+export interface ExclusionCandidate {
+  exe: string;
+  name: string;
+}
+
+export interface ExclusionCandidates {
+  running: ExclusionCandidate[];
+  recent: ExclusionCandidate[];
+}
 
 export interface AppInfo {
   version: string;
@@ -325,6 +406,14 @@ export const settingsApi = {
   appInfo: () => invoke<AppInfo>("app_info"),
   getAll: settingsReader.get,
   update: (patch: AppSettingsPatch) => settingsReader.change(() => invoke<AppSettings>("settings_update", { patch })),
+  listExclusionCandidates: () => invoke<ExclusionCandidates>("list_exclusion_candidates"),
+  pickExcludedApp: () => invoke<string | null>("pick_excluded_app"),
+  setAppExclusion: (exe: string, excluded: boolean) =>
+    settingsReader.change(() => invoke<string[]>("set_app_exclusion", { exe, excluded })),
+  upsertAppRule: (exe: string, exclude: boolean, autoTagIds: number[]) =>
+    settingsReader.change(() => invoke<AppRule[]>("upsert_app_rule", { exe, exclude, autoTagIds })),
+  removeAppRule: (exe: string) =>
+    settingsReader.change(() => invoke<AppRule[]>("remove_app_rule", { exe })),
   pickBackgrounds: () => settingsReader.change(() => invoke<AppSettings | null>("settings_pick_backgrounds")),
   backgroundFromClipboard: () => settingsReader.change(() => invoke<AppSettings>("settings_background_from_clipboard")),
   removeBackground: (hash: string) => settingsReader.change(() => invoke<AppSettings>("settings_remove_background", { hash })),
@@ -345,6 +434,7 @@ export const settingsApi = {
   openLibrary: () => invoke<void>("open_panel", { panel: "library" }),
   openLogs: () => invoke<void>("data_open_logs"),
   openLicenses: () => invoke<void>("open_licenses"),
+  openUpdatePage: () => invoke<void>("open_update_page"),
   copyDiagnostics: () => invoke<void>("diagnostics_copy"),
   backup: () => invoke<string>("data_backup"),
   clipsClear: (includePinned: boolean) => invoke<number>("clips_clear", { includePinned }),

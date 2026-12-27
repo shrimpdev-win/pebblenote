@@ -150,15 +150,22 @@ impl Registrations {
     fn restore_action(&mut self, backend: &mut impl Backend, action: Action, old: &str) -> Vec<String> {
         self.approved[action.index()] = None;
         backend.gate(self);
-        let old_id = parse(old).ok().map(|s| s.id());
+        let old_trimmed = old.trim();
+        let old_id = if old_trimmed.is_empty() {
+            None
+        } else {
+            parse(old_trimmed).ok().map(|s| s.id())
+        };
         let remove: Vec<_> = self.known.iter().filter(|(id, b)| b.action == action && Some(**id) != old_id).map(|(id, _)| *id).collect();
         let mut errors = Vec::new();
         for id in remove {
             if let Err(e) = self.remove(backend, id) { errors.push(e.to_string()); }
         }
-        match self.ensure(backend, action, old) {
-            Ok(id) => self.approved[action.index()] = Some(id),
-            Err(e) => errors.push(e.to_string()),
+        if !old_trimmed.is_empty() {
+            match self.ensure(backend, action, old_trimmed) {
+                Ok(id) => self.approved[action.index()] = Some(id),
+                Err(e) => errors.push(e.to_string()),
+            }
         }
         self.display(backend);
         errors
@@ -166,10 +173,27 @@ impl Registrations {
 
     fn set(&mut self, backend: &mut impl Backend, saved: &[String; 3], action: Action, accelerator: &str) -> AppResult<String> {
         let normalized = accelerator.trim();
-        let new = parse(normalized)?;
         let old = &saved[action.index()];
+        if normalized.is_empty() {
+            self.last_saved = Some(saved.clone());
+            let result = (|| {
+                self.approved[action.index()] = None;
+                backend.gate(self);
+                let remove: Vec<_> = self.known.iter().filter(|(_, b)| b.action == action).map(|(id, _)| *id).collect();
+                for id in remove { self.remove(backend, id)?; }
+                if !old.is_empty() { backend.save(action, "")?; }
+                let mut committed_saved = saved.clone();
+                committed_saved[action.index()] = String::new();
+                self.last_saved = Some(committed_saved);
+                self.display(backend);
+                Ok(String::new())
+            })();
+            return result.map_err(|e| combined(e, self.restore_action(backend, action, old)));
+        }
+        let new = parse(normalized)?;
         for other in Action::ALL.into_iter().filter(|a| *a != action) {
-            if parse(&saved[other.index()]).is_ok_and(|s| s == new) {
+            let other_saved = saved[other.index()].trim();
+            if !other_saved.is_empty() && parse(other_saved).is_ok_and(|s| s == new) {
                 return Err(AppError::Other(tf("err.shortcutDuplicate", &[("acc", &normalized)])));
             }
         }
@@ -181,7 +205,7 @@ impl Registrations {
             backend.gate(self);
             let remove: Vec<_> = self.known.iter().filter(|(id, b)| b.action == action && **id != new_id).map(|(id, _)| *id).collect();
             for id in remove { self.remove(backend, id)?; }
-            let same = parse(old).is_ok_and(|s| s == new);
+            let same = !old.trim().is_empty() && parse(old).is_ok_and(|s| s == new);
             // A same-value retry still repairs missing native registration. Keep stored spelling.
             let committed = if same { old.as_str() } else { normalized };
             if !same { backend.save(action, committed)?; }
@@ -207,7 +231,11 @@ impl Registrations {
         let mut errors = Vec::new();
         let mut desired = BTreeMap::new();
         for action in Action::ALL {
-            match parse(&saved[action.index()]) {
+            let acc = saved[action.index()].trim();
+            if acc.is_empty() {
+                continue;
+            }
+            match parse(acc) {
                 Ok(key) if !desired.contains_key(&key.id()) => { desired.insert(key.id(), action); }
                 Ok(_) => errors.push(tf("err.shortcutDuplicate", &[("acc", &saved[action.index()])])),
                 Err(e) => errors.push(e.to_string()),
@@ -219,7 +247,7 @@ impl Registrations {
         }
         for action in Action::ALL {
             if !desired.values().any(|a| *a == action) { continue; }
-            match self.ensure(backend, action, &saved[action.index()]) {
+            match self.ensure(backend, action, saved[action.index()].trim()) {
                 Ok(id) => self.approved[action.index()] = Some(id),
                 Err(e) => errors.push(e.to_string()),
             }

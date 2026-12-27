@@ -153,8 +153,9 @@ fn read_consistent(access: &mut impl SnapshotAccess, policy: &CapturePolicy, own
     // The exclusion list is checked against the clipboard owner, or against the foreground app
     // when no window owns the clipboard (`source::resolve`). An app that cannot be identified
     // cannot safely bypass a configured list. A recorded owner-less clip carries no app or title.
-    if source.policy_exe().is_none() && !excluded.is_empty() { return Ok(Outcome::Skipped("source_unavailable")); }
-    if source.matches_any(excluded) { return Ok(Outcome::Skipped("excluded_app")); }
+    if let Some(reason) = source.exclusion_skip_reason(excluded) {
+        return Ok(Outcome::Skipped(reason));
+    }
     let result = access.payload(policy.images)?;
     // Delayed rendering can modify the clipboard even while it is open. Never join metadata
     // from one generation with data from another generation.
@@ -458,6 +459,63 @@ mod tests {
             Outcome::Captured { source, .. } => assert!(source.exe.is_none() && source.title.is_none()),
             Outcome::Skipped(reason) => panic!("owner-less clip skipped: {reason}"),
         }
+    }
+
+    #[test]
+    fn reader_blocks_unicode_whitespace_legacy_entries_and_uwp_ownerless_foreground_without_reading_payload() {
+        let unicode_policy = CapturePolicy {
+            paused: false,
+            images: true,
+            excluded: Some(vec!["  ÜApp.EXE  ".into(), "EnpassUwp.exe".into()]),
+        };
+        let mut unicode_app = fake(Some("üapp.exe"), 1, 1);
+        assert!(matches!(
+            read_consistent(&mut unicode_app, &unicode_policy, |_| false).unwrap(),
+            Outcome::Skipped("excluded_app")
+        ));
+        assert_eq!(unicode_app.reads, 0);
+
+        // UWP ownerless foreground with confirmed unique CoreWindow child -> blocked as excluded_app.
+        let uwp_obs = source::ForegroundObservation {
+            pid: 300,
+            class_name: source::UWP_FRAME_CLASS.into(),
+            exe: Some(source::UWP_HOST_EXE.into()),
+            children: vec![source::ChildWindowInfo { pid: 501, class_name: source::UWP_CORE_WINDOW_CLASS.into() }],
+        };
+        let uwp_front = source::resolve_ownerless_foreground(&uwp_obs, |pid| (pid == 501).then(|| "enpassuwp.EXE".into()));
+        let mut uwp_blocked = fake_from(source::resolve(None, Some(uwp_front)), 2, 2);
+        assert!(matches!(
+            read_consistent(&mut uwp_blocked, &unicode_policy, |_| false).unwrap(),
+            Outcome::Skipped("excluded_app")
+        ));
+        assert_eq!(uwp_blocked.reads, 0);
+
+        // Ambiguous UWP host (two CoreWindow children) -> fails closed as source_unavailable.
+        let ambiguous_obs = source::ForegroundObservation {
+            pid: 300,
+            class_name: source::UWP_FRAME_CLASS.into(),
+            exe: Some(source::UWP_HOST_EXE.into()),
+            children: vec![
+                source::ChildWindowInfo { pid: 501, class_name: source::UWP_CORE_WINDOW_CLASS.into() },
+                source::ChildWindowInfo { pid: 502, class_name: source::UWP_CORE_WINDOW_CLASS.into() },
+            ],
+        };
+        let ambiguous_front = source::resolve_ownerless_foreground(&ambiguous_obs, |_| Some("Any.exe".into()));
+        let mut uwp_ambiguous = fake_from(source::resolve(None, Some(ambiguous_front)), 3, 3);
+        assert!(matches!(
+            read_consistent(&mut uwp_ambiguous, &unicode_policy, |_| false).unwrap(),
+            Outcome::Skipped("source_unavailable")
+        ));
+        assert_eq!(uwp_ambiguous.reads, 0);
+
+        // Unavailable privacy policy (poisoned lock) -> fails closed before touching payload.
+        let unavailable = CapturePolicy { paused: false, images: true, excluded: None };
+        let mut allowed = fake(Some("notes.exe"), 4, 4);
+        assert!(matches!(
+            read_consistent(&mut allowed, &unavailable, |_| false).unwrap(),
+            Outcome::Skipped("privacy_policy_unavailable")
+        ));
+        assert_eq!(allowed.reads, 0);
     }
 
     #[test]

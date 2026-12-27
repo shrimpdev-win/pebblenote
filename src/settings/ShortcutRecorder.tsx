@@ -1,5 +1,5 @@
 import { useEffect, useId, useRef, useState } from "react";
-import { t } from "../i18n";
+import { useT } from "../i18n";
 import { settingsApi, type ShortcutAction } from "../lib/api";
 import { acceleratorLabels } from "../lib/shortcutLabels";
 import styles from "./Settings.module.css";
@@ -89,6 +89,7 @@ interface Props {
 }
 
 export function ShortcutRecorder({ action, label, value, onChange, activeRecorder = null, onActiveChange, onBackgroundError }: Props) {
+  const t = useT();
   const labelId = useId();
   const valueId = useId();
   const disabled = activeRecorder !== null && activeRecorder !== valueId;
@@ -185,6 +186,8 @@ export function ShortcutRecorder({ action, label, value, onChange, activeRecorde
     };
   }, [recording, action]);
 
+  const hasValue = value.trim().length > 0;
+
   return (
     <div className={styles.row} aria-busy={pending}>
       <div className={styles.rowLabel} id={labelId}>{label}</div>
@@ -205,7 +208,31 @@ export function ShortcutRecorder({ action, label, value, onChange, activeRecorde
         >
           {recording
             ? t("settings.shortcutRecording")
-            : acceleratorLabels(value).map((k, i) => <kbd key={i}>{k}</kbd>)}
+            : hasValue
+              ? acceleratorLabels(value).map((k, i) => <kbd key={i}>{k}</kbd>)
+              : <span className={styles.shortcutUnset}>{t("settings.shortcutUnset")}</span>}
+        </button>
+        <button
+          type="button"
+          aria-label={`${label}: ${t("settings.shortcutClear")}`}
+          disabled={disabled || recording || pending || !hasValue}
+          className={styles.link}
+          onClick={async () => {
+            if (pendingRef.current || recording || disabled || !hasValue) return;
+            requestPending(true);
+            onActiveRef.current?.(valueId, true);
+            setError(null);
+            try {
+              onChangeRef.current(await settingsApi.shortcutSet(action, ""));
+            } catch (err) {
+              reportError(err);
+            } finally {
+              requestPending(false);
+              onActiveRef.current?.(valueId, false);
+            }
+          }}
+        >
+          {t("settings.shortcutClear")}
         </button>
         <button
           type="button"
@@ -218,7 +245,7 @@ export function ShortcutRecorder({ action, label, value, onChange, activeRecorde
             onActiveRef.current?.(valueId, true);
             setError(null);
             try {
-              onChange(await settingsApi.shortcutReset(action));
+              onChangeRef.current(await settingsApi.shortcutReset(action));
             } catch (err) {
               reportError(err);
             } finally {

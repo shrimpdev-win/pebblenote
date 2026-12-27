@@ -1,6 +1,6 @@
 [package]
 name = "pebblenote"
-version = "0.4.0"
+version = "0.6.0"
 description = "Clipboard history and desktop sticky notes"
 authors = ["shrimpdev"]
 license = "GPL-3.0-only"
@@ -40,7 +40,7 @@ clipboard-win = { version = "5.4.1", features = ["monitor"] }
 sha2 = "0.11.1"
 hex = "0.4.3"
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "ico"] }
-windows = { version = "0.62.2", features = ["ApplicationModel", "Win32_Storage_Packaging_Appx", "Win32_System_WinRT", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Accessibility", "Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_UI_HiDpi", "Win32_UI_Shell", "Win32_System_Com", "Win32_UI_WindowsAndMessaging", "Win32_System_LibraryLoader", "Win32_System_Threading", "Win32_System_DataExchange", "Win32_Security", "Win32_System_SystemInformation", "Media_Ocr", "Graphics_Imaging", "Security_Cryptography", "Storage_Streams", "Foundation_Collections"] }
+windows = { version = "0.62.2", features = ["ApplicationModel", "Win32_Storage_Packaging_Appx", "Win32_Storage_FileSystem", "Win32_System_WinRT", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Accessibility", "Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_UI_HiDpi", "Win32_UI_Shell", "Win32_System_Com", "Win32_UI_WindowsAndMessaging", "Win32_System_LibraryLoader", "Win32_System_Threading", "Win32_System_DataExchange", "Win32_Security", "Win32_System_SystemInformation", "Media_Ocr", "Graphics_Imaging", "Security_Cryptography", "Storage_Streams", "Foundation_Collections"] }
 webview2-com = "0.39.1"
 tauri-plugin-global-shortcut = "2.4.1"
 tauri-plugin-dialog = "2.8.3"

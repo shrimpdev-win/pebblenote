@@ -3,7 +3,7 @@ pub mod health;
 mod ingest;
 pub mod paste;
 mod reader;
-mod source;
+pub(crate) mod source;
 pub mod writer;
 
 use std::sync::MutexGuard;

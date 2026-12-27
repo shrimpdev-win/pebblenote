@@ -240,17 +240,65 @@ pub(crate) fn snapshot_validated(source: &Path, target: &Path, max_version: i64)
     result
 }
 
-pub fn stage_restore(live: &Connection, paths: &AppPaths, source: &Path, max_version: i64) -> AppResult<()> {
+/// A validated restore candidate written to a hidden temp file, not yet published as
+/// `restore-pending.db`. Dropping without `promote()` removes the temp file so a failed
+/// archival step can never leave behind a cancelled restore.
+pub struct StagedRestore {
+    temporary: PathBuf,
+    pending: PathBuf,
+    finished: bool,
+}
+
+impl StagedRestore {
+    /// Atomically publishes the staged candidate as `restore-pending.db`.
+    pub fn promote(mut self) -> AppResult<()> {
+        let result = std::fs::rename(&self.temporary, &self.pending).map_err(AppError::from);
+        self.finished = true;
+        if let Err(err) = result {
+            if let Err(cleanup_err) = remove_if_exists(&self.temporary) {
+                return Err(AppError::Other(format!(
+                    "{err}; failed to remove temporary staged restore {}: {cleanup_err}",
+                    self.temporary.display()
+                )));
+            }
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    /// Explicitly removes the unpublished temporary file and surfaces any removal error.
+    pub fn discard(mut self) -> AppResult<()> {
+        self.finished = true;
+        remove_if_exists(&self.temporary)
+    }
+}
+
+impl Drop for StagedRestore {
+    fn drop(&mut self) {
+        if !self.finished {
+            let _ = remove_if_exists(&self.temporary);
+        }
+    }
+}
+
+/// Prepares a validated restore candidate in a temporary file and verifies the live DB
+/// WAL can be truncated, without publishing `restore-pending.db` yet.
+pub fn prepare_restore(live: &Connection, paths: &AppPaths, source: &Path, max_version: i64) -> AppResult<StagedRestore> {
     let temporary = unique_path(&paths.root, "restore", "tmp");
     let result: AppResult<()> = (|| {
         snapshot_validated(source, &temporary, max_version)?;
         let busy: i64 = live.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))?;
         if busy != 0 { return Err(AppError::Other("Database is busy; restore was not staged".into())); }
-        std::fs::rename(&temporary, pending_path(paths))?;
         Ok(())
     })();
     if result.is_err() { let _ = remove_if_exists(&temporary); }
-    result
+    result?;
+    Ok(StagedRestore { temporary, pending: pending_path(paths), finished: false })
+}
+
+#[cfg(test)]
+pub fn stage_restore(live: &Connection, paths: &AppPaths, source: &Path, max_version: i64) -> AppResult<()> {
+    prepare_restore(live, paths, source, max_version)?.promote()
 }
 
 #[derive(Serialize, Deserialize)]
@@ -268,15 +316,81 @@ fn visible_unique(parent: &Path, stem: &str, extension: &str) -> PathBuf {
         .find(|path| !path.exists()).expect("unbounded range")
 }
 
-/// Moves the live database and its WAL/SHM together, so committed WAL content stays with it.
+/// Moves the live database and its SQLite sidecars (`-wal`, `-journal`, `-shm`) together,
+/// so committed WAL or rollback-journal content stays with it. Propagates sidecar existence
+/// errors, rolls back already-moved files on failure, and never restores a split main DB
+/// if a critical WAL/journal sidecar could not be rolled back.
 fn set_aside_live_database(paths: &AppPaths, target: &Path) -> AppResult<()> {
-    for suffix in ["-wal", "-shm"] {
+    set_aside_live_database_with(paths, target, |path| path.try_exists(), |from, to| std::fs::rename(from, to))
+}
+
+fn set_aside_live_database_with<E, R>(
+    paths: &AppPaths,
+    target: &Path,
+    mut exists: E,
+    mut rename: R,
+) -> AppResult<()>
+where
+    E: FnMut(&Path) -> std::io::Result<bool>,
+    R: FnMut(&Path, &Path) -> std::io::Result<()>,
+{
+    if !exists(&paths.db)? {
+        return Err(AppError::Other(format!("Live database does not exist: {}", paths.db.display())));
+    }
+    let mut plan: Vec<(PathBuf, PathBuf, bool)> = Vec::with_capacity(4);
+    plan.push((paths.db.clone(), target.to_path_buf(), true));
+    for (suffix, critical) in [("-wal", true), ("-journal", true), ("-shm", false)] {
         let side = PathBuf::from(format!("{}{suffix}", paths.db.display()));
-        if side.exists() {
-            std::fs::rename(&side, PathBuf::from(format!("{}{suffix}", target.display())))?;
+        if exists(&side)? {
+            plan.push((side, PathBuf::from(format!("{}{suffix}", target.display())), critical));
         }
     }
-    std::fs::rename(&paths.db, target)?;
+    for (_, to, _) in &plan {
+        if exists(to)? {
+            return Err(AppError::Other(format!("Set-aside destination already exists: {}", to.display())));
+        }
+    }
+
+    let mut moved: Vec<(PathBuf, PathBuf, bool)> = Vec::with_capacity(plan.len());
+    let mut move_error: Option<std::io::Error> = None;
+    for (from, to, critical) in plan {
+        if let Err(err) = rename(&from, &to) {
+            move_error = Some(err);
+            break;
+        }
+        moved.push((from, to, critical));
+    }
+
+    if let Some(err) = move_error {
+        let mut rollback_errors: Vec<String> = Vec::new();
+        let mut critical_sidecar_stranded = false;
+        for (from, to, critical) in moved.into_iter().rev() {
+            let is_main = from == paths.db;
+            if is_main && critical_sidecar_stranded {
+                rollback_errors.push(format!(
+                    "kept {} beside stranded sidecar at {} to avoid splitting live DB",
+                    from.display(),
+                    to.display()
+                ));
+                continue;
+            }
+            if let Err(rollback_error) = rename(&to, &from) {
+                log::error!("failed to restore {} -> {}: {rollback_error}", to.display(), from.display());
+                rollback_errors.push(format!("{} -> {}: {rollback_error}", to.display(), from.display()));
+                if !is_main && critical {
+                    critical_sidecar_stranded = true;
+                }
+            }
+        }
+        if !rollback_errors.is_empty() {
+            return Err(AppError::Other(format!(
+                "Failed to set aside live database ({err}); rollback incomplete (files preserved around {}): {}",
+                target.display(),
+                rollback_errors.join("; ")
+            )));
+        }
+        return Err(err.into());
+    }
     Ok(())
 }
 
@@ -339,7 +453,7 @@ pub fn apply_pending_restore(paths: &AppPaths) -> AppResult<bool> {
         crate::startup::show_warning(&crate::i18n::tf("startup.restoreSkipped", &[("e", &error), ("path", &kept.display())]));
         return Ok(false);
     }
-    let previous_backup = if paths.db.exists() {
+    let previous_backup = if paths.db.try_exists()? {
         std::fs::create_dir_all(&paths.backups)?;
         let keep = next_backup_path(&paths.backups, true);
         match snapshot_validated(&paths.db, &keep, crate::db::migrations::latest_version()) {
@@ -355,7 +469,20 @@ pub fn apply_pending_restore(paths: &AppPaths) -> AppResult<bool> {
                 None
             }
         }
-    } else { None };
+    } else {
+        // Never wipe orphaned WAL or rollback-journal sidecars when the main DB is absent
+        // (for example after an interrupted or failed set-aside rollback).
+        for suffix in ["-wal", "-journal"] {
+            let side = PathBuf::from(format!("{}{suffix}", paths.db.display()));
+            if side.try_exists()? {
+                return Err(AppError::Other(format!(
+                    "Orphaned database sidecar {} exists without live database; original files were preserved",
+                    side.display()
+                )));
+            }
+        }
+        None
+    };
     let journal = RestoreJournal { previous_backup };
     atomic_write(&record, &serde_json::to_vec(&journal)?)?;
     #[cfg(feature = "native-validation")]
@@ -844,5 +971,173 @@ mod tests {
         std::fs::write(&blocked, b"not a directory").unwrap();
         assert!(referenced_blobs(&blocked).is_err());
         assert!(referenced_blobs(&dir.path().join("missing")).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn failed_set_aside_keeps_live_database_and_wal_together() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let paths = AppPaths::at(dir.path().join("profile"));
+        paths.ensure().unwrap();
+        let conn = database(&paths.db, "base");
+        conn.pragma_update(None, "journal_mode", "WAL").unwrap();
+        conn.pragma_update(None, "wal_autocheckpoint", 0).unwrap();
+        conn.execute("UPDATE settings SET value='\"in-wal\"' WHERE key='marker'", []).unwrap();
+        let wal = PathBuf::from(format!("{}-wal", paths.db.display()));
+        let db_bytes = std::fs::read(&paths.db).unwrap();
+        let wal_bytes = std::fs::read(&wal).unwrap();
+        drop(conn);
+        // Simulate an uncheckpointed crash state: main DB still has "base", WAL holds "in-wal".
+        std::fs::write(&paths.db, &db_bytes).unwrap();
+        std::fs::write(&wal, &wal_bytes).unwrap();
+        assert!(wal.exists(), "fixture must have an uncheckpointed WAL file");
+        let target = visible_unique(&paths.root, "before-restore-unverified", "db");
+        let lock = std::fs::OpenOptions::new().read(true).share_mode(0).open(&paths.db).unwrap();
+        assert!(set_aside_live_database(&paths, &target).is_err());
+        drop(lock);
+        assert!(paths.db.exists(), "live DB must remain in place");
+        assert!(wal.exists(), "WAL sidecar must not be split away from the live DB");
+        assert!(!PathBuf::from(format!("{}-wal", target.display())).exists());
+        assert_eq!(marker(&paths.db), "\"in-wal\"");
+
+        // Also test rollback when the main DB moves first but WAL is locked.
+        let conn2 = Connection::open(&paths.db).unwrap();
+        conn2.pragma_update(None, "journal_mode", "WAL").unwrap();
+        conn2.pragma_update(None, "wal_autocheckpoint", 0).unwrap();
+        conn2.execute("UPDATE settings SET value='\"in-wal-2\"' WHERE key='marker'", []).unwrap();
+        let db2 = std::fs::read(&paths.db).unwrap();
+        let wal2 = std::fs::read(&wal).unwrap();
+        drop(conn2);
+        std::fs::write(&paths.db, &db2).unwrap();
+        std::fs::write(&wal, &wal2).unwrap();
+        let lock_wal = std::fs::OpenOptions::new().read(true).share_mode(0).open(&wal).unwrap();
+        assert!(set_aside_live_database(&paths, &target).is_err());
+        drop(lock_wal);
+        assert!(paths.db.exists() && wal.exists(), "main DB must roll back if WAL rename fails");
+        assert!(!target.exists());
+        assert_eq!(marker(&paths.db), "\"in-wal-2\"");
+    }
+
+    #[test]
+    fn set_aside_live_database_moves_rollback_journal_with_live_db() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = AppPaths::at(dir.path().join("profile"));
+        paths.ensure().unwrap();
+        let live = database(&paths.db, "backup-state");
+        let backup = create(&live, &paths.backups).unwrap();
+        stage_restore(&live, &paths, &backup, migrations::latest_version()).unwrap();
+        drop(live);
+
+        // Simulate a damaged/unverified live DB with a rollback -journal sidecar.
+        let journal = PathBuf::from(format!("{}-journal", paths.db.display()));
+        std::fs::write(&paths.db, b"unverified live main db").unwrap();
+        std::fs::write(&journal, b"hot rollback journal bytes").unwrap();
+
+        assert!(apply_pending_restore(&paths).unwrap());
+        assert_eq!(marker(&paths.db), "\"backup-state\"");
+        assert!(!journal.exists(), "live -journal must be moved away, not left behind");
+        let kept: Vec<_> = std::fs::read_dir(&paths.root).unwrap().flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("before-restore-unverified-") && e.file_name().to_string_lossy().ends_with(".db"))
+            .collect();
+        assert_eq!(kept.len(), 1);
+        let kept_journal = PathBuf::from(format!("{}-journal", kept[0].path().display()));
+        assert!(kept_journal.exists(), "rollback -journal must be preserved alongside unverified DB");
+        assert_eq!(std::fs::read(&kept_journal).unwrap(), b"hot rollback journal bytes");
+    }
+
+    #[test]
+    fn set_aside_propagates_sidecar_existence_errors_without_moving_live_db() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = AppPaths::at(dir.path().join("profile"));
+        paths.ensure().unwrap();
+        drop(database(&paths.db, "live"));
+        let wal = PathBuf::from(format!("{}-wal", paths.db.display()));
+        std::fs::write(&wal, b"wal-data").unwrap();
+        let target = visible_unique(&paths.root, "before-restore-unverified", "db");
+
+        let err = set_aside_live_database_with(
+            &paths,
+            &target,
+            |path| {
+                if path == wal {
+                    return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "injected stat error"));
+                }
+                path.try_exists()
+            },
+            |from, to| std::fs::rename(from, to),
+        );
+        assert!(err.is_err());
+        assert!(paths.db.exists(), "main DB must not move when sidecar existence check fails");
+        assert!(!target.exists());
+        assert_eq!(marker(&paths.db), "\"live\"");
+    }
+
+    #[test]
+    fn failed_set_aside_rollback_keeps_db_with_stranded_wal_and_protects_orphaned_journal() {
+        // Case 1: main DB + WAL moved to target, SHM fails, and WAL rollback fails.
+        // Rollback must NOT restore main DB alone without its WAL.
+        let dir = tempfile::tempdir().unwrap();
+        let paths = AppPaths::at(dir.path().join("profile-wal"));
+        paths.ensure().unwrap();
+        let conn = database(&paths.db, "base");
+        conn.pragma_update(None, "journal_mode", "WAL").unwrap();
+        conn.pragma_update(None, "wal_autocheckpoint", 0).unwrap();
+        conn.execute("UPDATE settings SET value='\"in-wal\"' WHERE key='marker'", []).unwrap();
+        let wal = PathBuf::from(format!("{}-wal", paths.db.display()));
+        let shm = PathBuf::from(format!("{}-shm", paths.db.display()));
+        let db_bytes = std::fs::read(&paths.db).unwrap();
+        let wal_bytes = std::fs::read(&wal).unwrap();
+        drop(conn);
+        std::fs::write(&paths.db, &db_bytes).unwrap();
+        std::fs::write(&wal, &wal_bytes).unwrap();
+        std::fs::write(&shm, b"shm-placeholder").unwrap();
+
+        let target = visible_unique(&paths.root, "before-restore-unverified", "db");
+        let target_wal = PathBuf::from(format!("{}-wal", target.display()));
+        let err = set_aside_live_database_with(&paths, &target, |p| p.try_exists(), |from, to| {
+            if from == shm {
+                return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "shm locked"));
+            }
+            if from == target_wal && to == wal {
+                return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "target-wal rollback locked"));
+            }
+            std::fs::rename(from, to)
+        });
+        assert!(err.is_err());
+        assert!(err.unwrap_err().to_string().contains("rollback incomplete"));
+        assert!(!paths.db.exists(), "main DB must not be restored split from stranded WAL");
+        assert!(target.exists() && target_wal.exists(), "main DB and WAL must remain paired at target");
+        assert_eq!(marker(&target), "\"in-wal\"");
+
+        // Case 2: main DB moved to target, -journal move fails, and main DB rollback also fails.
+        // Next apply_pending_restore must refuse to delete the orphaned live -journal.
+        let paths_j = AppPaths::at(dir.path().join("profile-journal"));
+        paths_j.ensure().unwrap();
+        let live_j = database(&paths_j.db, "backup-ok");
+        let backup_j = create(&live_j, &paths_j.backups).unwrap();
+        stage_restore(&live_j, &paths_j, &backup_j, migrations::latest_version()).unwrap();
+        drop(live_j);
+        let live_journal = PathBuf::from(format!("{}-journal", paths_j.db.display()));
+        std::fs::write(&live_journal, b"critical rollback journal").unwrap();
+        let target_j = visible_unique(&paths_j.root, "before-restore-unverified", "db");
+
+        let err_j = set_aside_live_database_with(&paths_j, &target_j, |p| p.try_exists(), |from, to| {
+            if from == live_journal {
+                return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "journal locked"));
+            }
+            if from == target_j && to == paths_j.db {
+                return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "target rollback locked"));
+            }
+            std::fs::rename(from, to)
+        });
+        assert!(err_j.is_err());
+        assert!(err_j.unwrap_err().to_string().contains("rollback incomplete"));
+        assert!(target_j.exists() && live_journal.exists() && !paths_j.db.exists());
+
+        // Next startup must fail closed instead of running clear_live_sidecars and wiping live_journal.
+        assert!(apply_pending_restore(&paths_j).is_err());
+        assert!(target_j.exists(), "set-aside main DB must remain intact");
+        assert_eq!(std::fs::read(&live_journal).unwrap(), b"critical rollback journal");
     }
 }

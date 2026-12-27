@@ -202,3 +202,102 @@ fn isolated_search_paging_and_image_pipeline() {
         "scope": "Production bounded DIB decode, pixel hash, PNG encode, atomic original write, SQLite upsert and WebP derivatives; clipboard lock, 100 ms event coalescing, queueing and UI omitted. This is not full clipboard-to-visible latency."
     }));
 }
+
+#[test]
+#[ignore = "opt-in performance measurement: isolated note checkpoint + save + clear sync pipeline"]
+fn isolated_note_sync_pipeline() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = AppPaths::at(dir.path().join("note-sync-profile"));
+    paths.ensure().unwrap();
+    let pool = db::open(&paths.db).unwrap();
+    let mut conn = pool.get().unwrap();
+    let note = notes::create(&conn, &notes::NewNote { title: "초기 회의 메모", at: 1, ..Default::default() }).unwrap();
+    let hash_a = "a".repeat(64);
+    let hash_b = "b".repeat(64);
+    let mut blocks = Vec::with_capacity(260);
+    for i in 0..240 {
+        blocks.push(json!({
+            "type": "paragraph",
+            "content": [
+                { "type": "text", "text": format!("항목 {i:03} — PebbleNote 동기화 성능 측정용 합성 메모 본문입니다. "), "marks": [{ "type": "bold" }] },
+                { "type": "text", "text": format!("Project sync benchmark token_{i:04} with link and style."), "marks": [{ "type": "textStyle", "attrs": { "color": "#1a73e8", "fontSize": "14px" } }] }
+            ]
+        }));
+    }
+    blocks.push(json!({ "type": "image", "attrs": { "src": format!("http://mmblob.localhost/orig/{hash_a}") } }));
+    blocks.push(json!({
+        "type": "taskList",
+        "content": (0..15).map(|i| json!({
+            "type": "taskItem",
+            "attrs": { "checked": i % 2 == 0 },
+            "content": [{ "type": "paragraph", "content": [{ "type": "text", "text": format!("체크리스트 작업 {i:02} 검토") }] }]
+        })).collect::<Vec<_>>()
+    }));
+    blocks.push(json!({ "type": "image", "attrs": { "src": format!("http://mmblob.localhost/orig/{hash_b}") } }));
+
+    let build_draft = |rev: u64| {
+        let mut content = blocks.clone();
+        content[0] = json!({
+            "type": "paragraph",
+            "content": [{ "type": "text", "text": format!("개정 {rev:03} — 최신 회의 요약 및 동기화 테스트 본문") }]
+        });
+        let doc = json!({ "type": "doc", "content": content }).to_string();
+        let text = format!("개정 {rev:03} — 최신 회의 요약 및 동기화 테스트 본문\n{}", "합성 본문 라인 서울 회의 메모 sync benchmark. ".repeat(180));
+        let markdown = format!("# 개정 {rev:03}\n\n{text}\n\n![](http://mmblob.localhost/orig/{hash_a})\n![](http://mmblob.localhost/orig/{hash_b})");
+        crate::drafts::Draft {
+            version: 1,
+            title: format!("동기화 성능 메모 {rev:03}"),
+            doc,
+            text,
+            markdown,
+            blobs: vec![hash_a.clone(), hash_b.clone()],
+            at: 1_000 + rev as i64,
+        }
+    };
+
+    crate::drafts::open(&paths, &note, "bench-session").unwrap();
+    // Warmup
+    for rev in 1..=5u64 {
+        let d = build_draft(rev);
+        crate::drafts::put(&paths, &note, "bench-session".into(), rev, d.clone()).unwrap();
+        let c = notes::Content { doc: &d.doc, text: &d.text, markdown: &d.markdown, blobs: &d.blobs };
+        notes::save_revision(&mut conn, note.id, Some(&d.title), &c, 2_000 + rev as i64).unwrap();
+        crate::drafts::clear_saved(&paths, note.id, &d.title, &c).unwrap();
+    }
+
+    let mut parse_samples = Vec::with_capacity(SAMPLES);
+    let mut save_samples = Vec::with_capacity(SAMPLES);
+    let mut cycle_samples = Vec::with_capacity(SAMPLES);
+    let mut doc_bytes = 0usize;
+    for i in 0..SAMPLES {
+        let rev = 6 + i as u64;
+        let d = build_draft(rev);
+        doc_bytes = d.doc.len();
+
+        let t0 = Instant::now();
+        let imgs = crate::export::document_images(&d.doc).unwrap();
+        parse_samples.push(t0.elapsed().as_secs_f64() * 1000.0);
+        assert_eq!(imgs.len(), 2);
+
+        let t_cycle = Instant::now();
+        crate::drafts::put(&paths, &note, "bench-session".into(), rev, d.clone()).unwrap();
+        let c = notes::Content { doc: &d.doc, text: &d.text, markdown: &d.markdown, blobs: &d.blobs };
+        let t_save = Instant::now();
+        notes::save_revision(&mut conn, note.id, Some(&d.title), &c, 2_000 + rev as i64).unwrap();
+        save_samples.push(t_save.elapsed().as_secs_f64() * 1000.0);
+        crate::drafts::clear_saved(&paths, note.id, &d.title, &c).unwrap();
+        cycle_samples.push(t_cycle.elapsed().as_secs_f64() * 1000.0);
+    }
+
+    let final_note = notes::get(&conn, note.id).unwrap().unwrap();
+    assert_eq!(final_note.title, format!("동기화 성능 메모 {:03}", 5 + SAMPLES));
+    let fts_hits: i64 = conn.query_row("SELECT count(*) FROM notes_fts WHERE notes_fts MATCH '\"동기화 성능 메모\"'", [], |r| r.get(0)).unwrap();
+    assert_eq!(fts_hits, 1);
+
+    output("note-sync-pipeline", json!({
+        "docBytes": doc_bytes,
+        "documentImages": distribution(&parse_samples),
+        "saveRevision": distribution(&save_samples),
+        "fullSyncCycle": distribution(&cycle_samples),
+    }));
+}

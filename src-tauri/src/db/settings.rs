@@ -7,6 +7,7 @@ pub const RETENTION_DAYS: &str = "retention_days";
 pub const MAX_ITEMS: &str = "max_items";
 pub const CAPTURE_IMAGES: &str = "capture_images";
 pub const EXCLUDED_APPS: &str = "excluded_apps";
+pub const APP_RULES: &str = "app_rules";
 pub const THEME: &str = "theme";
 pub const MODE: &str = "mode";
 pub const THEMES: &[&str] = &["fluent", "paper", "neon", "aurora", "pop"];
@@ -115,8 +116,188 @@ pub fn remove(conn: &Connection, key: &str) -> AppResult<()> {
     Ok(())
 }
 
+/// Per-application clipboard capture rule: exclude from history and/or auto-assign tags.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppRule {
+    pub exe: String,
+    pub exclude: bool,
+    #[serde(default)]
+    pub auto_tag_ids: Vec<i64>,
+}
+
+fn normalize_tag_ids(ids: &[i64]) -> Vec<i64> {
+    let mut out: Vec<i64> = ids.iter().copied().filter(|&id| id > 0).collect();
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
 pub fn excluded_apps(conn: &Connection) -> AppResult<Vec<String>> {
     get_or(conn, EXCLUDED_APPS, DEFAULT_EXCLUDED_APPS.iter().map(|s| s.to_string()).collect())
+}
+
+/// Reads per-app clipboard rules, synthesizing default exclusion rules from `excluded_apps`
+/// when `app_rules` has not been stored yet and keeping legacy excluded entries reconciled.
+pub fn app_rules(conn: &Connection) -> AppResult<Vec<AppRule>> {
+    let excluded = excluded_apps(conn)?;
+    let stored = get::<Vec<AppRule>>(conn, APP_RULES)?;
+    let mut rules = match stored {
+        Some(list) => list
+            .into_iter()
+            .map(|mut rule| {
+                rule.auto_tag_ids = normalize_tag_ids(&rule.auto_tag_ids);
+                rule
+            })
+            .collect::<Vec<_>>(),
+        None => excluded
+            .iter()
+            .map(|exe| AppRule {
+                exe: exe.clone(),
+                exclude: true,
+                auto_tag_ids: Vec::new(),
+            })
+            .collect(),
+    };
+    for exe in excluded {
+        if let Some(existing) = rules
+            .iter_mut()
+            .find(|r| r.exe == exe || crate::exclusions::same_exe_name(&r.exe, &exe))
+        {
+            existing.exclude = true;
+        } else {
+            rules.push(AppRule {
+                exe,
+                exclude: true,
+                auto_tag_ids: Vec::new(),
+            });
+        }
+    }
+    Ok(rules)
+}
+
+fn excluded_from_rules(rules: &[AppRule]) -> Vec<String> {
+    rules.iter().filter(|r| r.exclude).map(|r| r.exe.clone()).collect()
+}
+
+/// Atomically adds or updates one per-app rule (exclude toggle + auto-tag IDs) and keeps
+/// `excluded_apps` synchronized in the same IMMEDIATE SQLite transaction.
+pub fn upsert_app_rule(
+    conn: &mut Connection,
+    exe: &str,
+    exclude: bool,
+    auto_tag_ids: &[i64],
+) -> AppResult<(Vec<AppRule>, Vec<String>)> {
+    let tx = conn.transaction_with_behavior(r2d2_sqlite::rusqlite::TransactionBehavior::Immediate)?;
+    let mut rules = app_rules(&tx)?;
+    let clean_tags = normalize_tag_ids(auto_tag_ids);
+    if let Some(existing) = rules
+        .iter_mut()
+        .find(|r| r.exe == exe || crate::exclusions::same_exe_name(&r.exe, exe))
+    {
+        existing.exclude = exclude;
+        existing.auto_tag_ids = clean_tags;
+    } else {
+        rules.push(AppRule {
+            exe: exe.to_string(),
+            exclude,
+            auto_tag_ids: clean_tags,
+        });
+    }
+    let excluded = excluded_from_rules(&rules);
+    set(&tx, APP_RULES, &rules)?;
+    set(&tx, EXCLUDED_APPS, &excluded)?;
+    tx.commit()?;
+    Ok((rules, excluded))
+}
+
+/// Atomically removes one per-app rule (matching legacy malformed values verbatim as well)
+/// and keeps `excluded_apps` synchronized.
+pub fn remove_app_rule(conn: &mut Connection, exe: &str) -> AppResult<(Vec<AppRule>, Vec<String>)> {
+    let tx = conn.transaction_with_behavior(r2d2_sqlite::rusqlite::TransactionBehavior::Immediate)?;
+    let mut rules = app_rules(&tx)?;
+    let before = rules.len();
+    rules.retain(|existing| existing.exe != exe && !crate::exclusions::same_exe_name(&existing.exe, exe));
+    let excluded = excluded_from_rules(&rules);
+    if rules.len() != before {
+        set(&tx, APP_RULES, &rules)?;
+        set(&tx, EXCLUDED_APPS, &excluded)?;
+    }
+    tx.commit()?;
+    Ok((rules, excluded))
+}
+
+/// Removes a deleted tag ID from all saved per-app auto-tag rules.
+pub fn prune_tag_from_app_rules(conn: &mut Connection, tag_id: i64) -> AppResult<Option<Vec<AppRule>>> {
+    let tx = conn.transaction_with_behavior(r2d2_sqlite::rusqlite::TransactionBehavior::Immediate)?;
+    let Some(mut rules) = get::<Vec<AppRule>>(&tx, APP_RULES)? else {
+        return Ok(None);
+    };
+    let mut changed = false;
+    for rule in &mut rules {
+        let before = rule.auto_tag_ids.len();
+        rule.auto_tag_ids.retain(|&id| id != tag_id);
+        if rule.auto_tag_ids.len() != before {
+            changed = true;
+        }
+    }
+    if changed {
+        set(&tx, APP_RULES, &rules)?;
+    }
+    tx.commit()?;
+    Ok(changed.then_some(rules))
+}
+
+/// Atomically adds or removes one excluded app entry inside an IMMEDIATE SQLite transaction,
+/// preserving existing defaults/user entries without case-insensitive duplicates.
+/// Removing also matches legacy malformed values verbatim so old entries can always be deleted.
+pub fn update_excluded_app(conn: &mut Connection, exe: &str, excluded: bool) -> AppResult<Vec<String>> {
+    let tx = conn.transaction_with_behavior(r2d2_sqlite::rusqlite::TransactionBehavior::Immediate)?;
+    let mut apps = excluded_apps(&tx)?;
+    let mut stored_rules = get::<Vec<AppRule>>(&tx, APP_RULES)?;
+    let mut apps_changed = false;
+    if excluded {
+        if !apps.iter().any(|existing| crate::exclusions::same_exe_name(existing, exe)) {
+            apps.push(exe.to_string());
+            apps_changed = true;
+        }
+        if let Some(rules) = stored_rules.as_mut() {
+            if let Some(rule) = rules
+                .iter_mut()
+                .find(|r| r.exe == exe || crate::exclusions::same_exe_name(&r.exe, exe))
+            {
+                rule.exclude = true;
+            } else {
+                rules.push(AppRule {
+                    exe: exe.to_string(),
+                    exclude: true,
+                    auto_tag_ids: Vec::new(),
+                });
+            }
+            set(&tx, APP_RULES, rules)?;
+        }
+    } else {
+        let before = apps.len();
+        apps.retain(|existing| existing != exe && !crate::exclusions::same_exe_name(existing, exe));
+        apps_changed = apps.len() != before;
+        if let Some(rules) = stored_rules.as_mut() {
+            rules.retain(|existing| {
+                let matches = existing.exe == exe || crate::exclusions::same_exe_name(&existing.exe, exe);
+                !matches || !existing.auto_tag_ids.is_empty()
+            });
+            for rule in rules.iter_mut() {
+                if rule.exe == exe || crate::exclusions::same_exe_name(&rule.exe, exe) {
+                    rule.exclude = false;
+                }
+            }
+            set(&tx, APP_RULES, rules)?;
+        }
+    }
+    if apps_changed {
+        set(&tx, EXCLUDED_APPS, &apps)?;
+    }
+    tx.commit()?;
+    Ok(apps)
 }
 
 pub fn default_note_color(conn: &Connection) -> AppResult<String> {
@@ -346,5 +527,196 @@ mod tests {
         assert!(refs.contains(&h1) && refs.contains(&h2) && refs.contains(&h3));
         remove_note_background(&conn, &h1).unwrap();
         assert!(default_note_bg(&conn).unwrap().is_none());
+    }
+
+    #[test]
+    fn update_excluded_app_preserves_defaults_user_values_dedupes_case_and_fails_closed() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        migrations::run(&mut conn).unwrap();
+
+        let added = update_excluded_app(&mut conn, "CustomApp.exe", true).unwrap();
+        assert_eq!(added.len(), DEFAULT_EXCLUDED_APPS.len() + 1);
+        assert_eq!(added.last().map(String::as_str), Some("CustomApp.exe"));
+        // Case-insensitive duplicate is not added again.
+        assert_eq!(update_excluded_app(&mut conn, "customapp.exe", true).unwrap(), added);
+
+        // Removing cleans up legacy case/whitespace/Unicode duplicates while preserving other entries.
+        set(&conn, EXCLUDED_APPS, &vec![
+            "KeePass.exe".to_string(),
+            "UserKeep.exe".to_string(),
+            "DupApp.exe".to_string(),
+            "dupapp.EXE".to_string(),
+            "  ÜApp.EXE  ".to_string(),
+            r"C:\Legacy\bad.exe".to_string(),
+            "   ".to_string(),
+        ]).unwrap();
+        assert_eq!(update_excluded_app(&mut conn, "üapp.exe", true).unwrap().len(), 7);
+        let after_dup = update_excluded_app(&mut conn, "DUPAPP.exe", false).unwrap();
+        assert_eq!(after_dup, vec!["KeePass.exe", "UserKeep.exe", "  ÜApp.EXE  ", r"C:\Legacy\bad.exe", "   "]);
+        let after_unicode = update_excluded_app(&mut conn, "üapp.exe", false).unwrap();
+        assert_eq!(after_unicode, vec!["KeePass.exe", "UserKeep.exe", r"C:\Legacy\bad.exe", "   "]);
+        let after_legacy_path = update_excluded_app(&mut conn, r"C:\Legacy\bad.exe", false).unwrap();
+        assert_eq!(after_legacy_path, vec!["KeePass.exe", "UserKeep.exe", "   "]);
+        let after = update_excluded_app(&mut conn, "   ", false).unwrap();
+        assert_eq!(after, vec!["KeePass.exe", "UserKeep.exe"]);
+        // Removing a non-existent entry is idempotent.
+        assert_eq!(update_excluded_app(&mut conn, "Absent.exe", false).unwrap(), after);
+
+        // Corrupted JSON fails closed without overwriting stored data.
+        conn.execute("UPDATE settings SET value = 'broken' WHERE key = ?1", [EXCLUDED_APPS]).unwrap();
+        assert!(update_excluded_app(&mut conn, "Any.exe", true).is_err());
+        let raw: String = conn.query_row("SELECT value FROM settings WHERE key = ?1", [EXCLUDED_APPS], |r| r.get(0)).unwrap();
+        assert_eq!(raw, "broken");
+    }
+
+    #[test]
+    fn app_rules_synthesizes_defaults_and_reconciles_legacy_excluded_entries() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        migrations::run(&mut conn).unwrap();
+
+        // Fresh DB synthesizes exclude=true rules from DEFAULT_EXCLUDED_APPS.
+        let initial = app_rules(&conn).unwrap();
+        assert_eq!(initial.len(), DEFAULT_EXCLUDED_APPS.len());
+        for (rule, &expected) in initial.iter().zip(DEFAULT_EXCLUDED_APPS.iter()) {
+            assert_eq!(rule.exe, expected);
+            assert!(rule.exclude);
+            assert!(rule.auto_tag_ids.is_empty());
+        }
+
+        // Stored APP_RULES normalizes tag IDs and reconciles any extra/matching EXCLUDED_APPS entries.
+        set(&conn, EXCLUDED_APPS, &vec!["Code.exe".to_string(), "LegacySecret.exe".to_string()]).unwrap();
+        set(
+            &conn,
+            APP_RULES,
+            &vec![AppRule {
+                exe: "CODE.EXE".to_string(),
+                exclude: false,
+                auto_tag_ids: vec![5, 2, 5, 0, -1],
+            }],
+        )
+        .unwrap();
+        let reconciled = app_rules(&conn).unwrap();
+        assert_eq!(
+            reconciled,
+            vec![
+                AppRule {
+                    exe: "CODE.EXE".to_string(),
+                    exclude: true,
+                    auto_tag_ids: vec![2, 5],
+                },
+                AppRule {
+                    exe: "LegacySecret.exe".to_string(),
+                    exclude: true,
+                    auto_tag_ids: Vec::new(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn upsert_remove_and_prune_app_rules_keep_excluded_apps_in_sync() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        migrations::run(&mut conn).unwrap();
+
+        // Upsert an auto-tag-only rule: normalizes tags and leaves EXCLUDED_APPS at defaults.
+        let (rules, excluded) = upsert_app_rule(&mut conn, "Code.exe", false, &[3, 1, 3, 0, -2]).unwrap();
+        assert_eq!(excluded.len(), DEFAULT_EXCLUDED_APPS.len());
+        assert_eq!(rules.len(), DEFAULT_EXCLUDED_APPS.len() + 1);
+        assert_eq!(
+            rules.last(),
+            Some(&AppRule {
+                exe: "Code.exe".to_string(),
+                exclude: false,
+                auto_tag_ids: vec![1, 3],
+            })
+        );
+        assert_eq!(excluded_apps(&conn).unwrap(), excluded);
+
+        // Case-insensitive upsert flips exclude=true while updating tags and syncs EXCLUDED_APPS.
+        let (rules, excluded) = upsert_app_rule(&mut conn, "CODE.EXE", true, &[2, 3]).unwrap();
+        assert_eq!(rules.len(), DEFAULT_EXCLUDED_APPS.len() + 1);
+        assert!(excluded.iter().any(|e| e == "Code.exe"));
+        assert_eq!(
+            rules.iter().find(|r| r.exe == "Code.exe"),
+            Some(&AppRule {
+                exe: "Code.exe".to_string(),
+                exclude: true,
+                auto_tag_ids: vec![2, 3],
+            })
+        );
+
+        // Pruning an unused tag returns None; pruning tag 3 removes only 3 across all rules.
+        assert_eq!(prune_tag_from_app_rules(&mut conn, 999).unwrap(), None);
+        let (rules, _) = upsert_app_rule(&mut conn, "Notes.exe", false, &[3]).unwrap();
+        assert_eq!(rules.len(), DEFAULT_EXCLUDED_APPS.len() + 2);
+        let pruned = prune_tag_from_app_rules(&mut conn, 3).unwrap().expect("tag 3 should be pruned");
+        assert_eq!(pruned.iter().find(|r| r.exe == "Code.exe").unwrap().auto_tag_ids, vec![2]);
+        assert!(pruned.iter().find(|r| r.exe == "Notes.exe").unwrap().auto_tag_ids.is_empty());
+        assert!(pruned.iter().find(|r| r.exe == "Code.exe").unwrap().exclude);
+
+        // Removing a rule deletes it from both APP_RULES and EXCLUDED_APPS (case-insensitively).
+        let (rules, excluded) = remove_app_rule(&mut conn, "code.exe").unwrap();
+        assert!(!rules.iter().any(|r| r.exe.eq_ignore_ascii_case("code.exe")));
+        assert!(!excluded.iter().any(|e| e.eq_ignore_ascii_case("code.exe")));
+        assert_eq!(excluded_apps(&conn).unwrap(), excluded);
+
+        // Removing a missing rule is idempotent.
+        let (rules_again, excluded_again) = remove_app_rule(&mut conn, "Absent.exe").unwrap();
+        assert_eq!(rules_again, rules);
+        assert_eq!(excluded_again, excluded);
+    }
+
+    #[test]
+    fn prune_tag_returns_none_before_app_rules_are_stored() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        migrations::run(&mut conn).unwrap();
+        assert_eq!(prune_tag_from_app_rules(&mut conn, 1).unwrap(), None);
+        assert_eq!(get::<Vec<AppRule>>(&conn, APP_RULES).unwrap(), None);
+    }
+
+    #[test]
+    fn update_excluded_app_synchronizes_with_stored_app_rules() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        migrations::run(&mut conn).unwrap();
+
+        // Seed APP_RULES with one tagged rule and one pure exclusion rule.
+        upsert_app_rule(&mut conn, "Code.exe", false, &[10, 20]).unwrap();
+        upsert_app_rule(&mut conn, "PureExcluded.exe", true, &[]).unwrap();
+
+        // Adding exclusion for an existing tagged rule preserves its auto_tag_ids.
+        let excluded = update_excluded_app(&mut conn, "code.exe", true).unwrap();
+        assert!(excluded.iter().any(|e| e.eq_ignore_ascii_case("code.exe")));
+        let code_rule = app_rules(&conn).unwrap().into_iter().find(|r| r.exe == "Code.exe").unwrap();
+        assert!(code_rule.exclude);
+        assert_eq!(code_rule.auto_tag_ids, vec![10, 20]);
+
+        // Removing exclusion for the tagged rule sets exclude=false but keeps the rule & auto_tag_ids.
+        let excluded = update_excluded_app(&mut conn, "CODE.EXE", false).unwrap();
+        assert!(!excluded.iter().any(|e| e.eq_ignore_ascii_case("code.exe")));
+        let code_rule = app_rules(&conn).unwrap().into_iter().find(|r| r.exe == "Code.exe").unwrap();
+        assert!(!code_rule.exclude);
+        assert_eq!(code_rule.auto_tag_ids, vec![10, 20]);
+
+        // Removing exclusion for a pure exclusion rule deletes it from APP_RULES completely.
+        let excluded = update_excluded_app(&mut conn, "pureexcluded.exe", false).unwrap();
+        assert!(!excluded.iter().any(|e| e.eq_ignore_ascii_case("pureexcluded.exe")));
+        assert!(
+            !app_rules(&conn)
+                .unwrap()
+                .iter()
+                .any(|r| r.exe.eq_ignore_ascii_case("pureexcluded.exe"))
+        );
+
+        // Adding a brand-new exclusion appends an exclude=true rule to APP_RULES.
+        let excluded = update_excluded_app(&mut conn, "NewSecret.exe", true).unwrap();
+        assert!(excluded.iter().any(|e| e == "NewSecret.exe"));
+        assert_eq!(
+            app_rules(&conn).unwrap().into_iter().find(|r| r.exe == "NewSecret.exe"),
+            Some(AppRule {
+                exe: "NewSecret.exe".to_string(),
+                exclude: true,
+                auto_tag_ids: Vec::new(),
+            })
+        );
     }
 }

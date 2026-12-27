@@ -98,12 +98,20 @@ impl Fake {
     fn assert_consistent(&self) {
         let saved = read_saved(&self.conn).unwrap();
         assert!(!self.suspended);
-        assert_eq!(self.registered.len(), 3);
+        let expected_registered = saved.iter().filter(|acc| !acc.trim().is_empty()).count();
+        assert_eq!(self.registered.len(), expected_registered);
         for action in Action::ALL {
-            let key = id(&saved[action.index()]);
-            assert_eq!(self.registered.get(&key), Some(&action));
-            assert!(self.permits(action, key));
-            assert_eq!(self.displayed[action.index()].as_ref(), Some(&saved[action.index()]));
+            let acc = &saved[action.index()];
+            if acc.trim().is_empty() {
+                assert_eq!(self.approved[action.index()], None);
+                assert_eq!(self.displayed[action.index()], None);
+                assert!(!self.registered.values().any(|a| *a == action));
+            } else {
+                let key = id(acc);
+                assert_eq!(self.registered.get(&key), Some(&action));
+                assert!(self.permits(action, key));
+                assert_eq!(self.displayed[action.index()].as_ref(), Some(acc));
+            }
         }
     }
 }
@@ -122,9 +130,13 @@ fn fixture() -> (Registrations, Fake) {
     fixture_with(Connection::open_in_memory().unwrap())
 }
 
-fn change(state: &mut Registrations, backend: &mut Fake, accelerator: &str) -> AppResult<String> {
+fn change_action(state: &mut Registrations, backend: &mut Fake, action: Action, accelerator: &str) -> AppResult<String> {
     let saved = read_saved(&backend.conn)?;
-    state.set(backend, &saved, Action::Flyout, accelerator)
+    state.set(backend, &saved, action, accelerator)
+}
+
+fn change(state: &mut Registrations, backend: &mut Fake, accelerator: &str) -> AppResult<String> {
+    change_action(state, backend, Action::Flyout, accelerator)
 }
 
 const NEW: &str = "Ctrl+Alt+V";
@@ -326,4 +338,184 @@ fn read_failure_fallback_never_uses_failed_draft_and_reports_native_recovery_fai
     assert!(backend.permits(Action::Flyout, id(OLD)));
     assert_eq!(backend.displayed[0].as_deref(), Some(OLD));
     assert_eq!(settings::get::<String>(&backend.conn, Action::Flyout.setting_key()).unwrap().as_deref(), Some(OLD));
+}
+
+#[test]
+fn unbinding_clears_registration_display_and_persists_across_resume() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("unbind.db");
+    let (mut state, mut backend) = fixture_with(Connection::open(&path).unwrap());
+
+    assert_eq!(change(&mut state, &mut backend, "").unwrap(), "");
+    assert_eq!(backend.calls, [Call::Unregister(id(OLD)), Call::Save(Action::Flyout)]);
+    assert!(!backend.permits(Action::Flyout, id(OLD)));
+    assert_eq!(backend.displayed[0], None);
+    backend.assert_consistent();
+
+    // Persisted empty string survives reopen and does not revert to the default accelerator.
+    let reopened = Connection::open(&path).unwrap();
+    assert_eq!(read_saved(&reopened).unwrap()[0], "");
+
+    // Re-unbinding an already empty shortcut is a no-op with zero backend/DB calls.
+    backend.calls.clear();
+    assert_eq!(change(&mut state, &mut backend, "   ").unwrap(), "");
+    assert!(backend.calls.is_empty());
+    backend.assert_consistent();
+
+    // Suspend/resume keeps the unbound action unregistered and leaves the other actions active.
+    let saved = read_saved(&backend.conn).unwrap();
+    state.suspend(&mut backend, &saved).unwrap();
+    assert!(backend.registered.is_empty());
+    backend.calls.clear();
+    state.resume(&mut backend, &saved).unwrap();
+    assert_eq!(backend.registered.len(), 2);
+    assert!(!backend.calls.contains(&Call::Register(id(OLD))));
+    backend.assert_consistent();
+
+    // Fresh process startup (`Registrations::default()`) with persisted empty value stays unbound.
+    let mut restarted = Registrations::default();
+    let mut fresh_backend = Fake {
+        conn: Connection::open(&path).unwrap(),
+        registered: BTreeMap::new(),
+        fail_register: BTreeMap::new(),
+        fail_unregister: BTreeMap::new(),
+        calls: Vec::new(),
+        approved: [None; 3],
+        suspended: false,
+        displayed: [None, None, None],
+    };
+    let fresh_saved = read_saved(&fresh_backend.conn).unwrap();
+    restarted.resume(&mut fresh_backend, &fresh_saved).unwrap();
+    fresh_backend.assert_consistent();
+    assert_eq!(fresh_backend.registered.len(), 2);
+    assert_eq!(fresh_backend.displayed[0], None);
+
+    // Unbinding all three actions leaves zero registered shortcuts across resume.
+    change_action(&mut state, &mut backend, Action::NewNote, "").unwrap();
+    change_action(&mut state, &mut backend, Action::ToggleNotes, "").unwrap();
+    let all_empty = read_saved(&backend.conn).unwrap();
+    assert_eq!(all_empty, ["", "", ""]);
+    state.resume(&mut backend, &all_empty).unwrap();
+    assert!(backend.registered.is_empty());
+    assert!(backend.displayed.iter().all(Option::is_none));
+    backend.assert_consistent();
+}
+
+#[test]
+fn rollback_on_save_failure_when_unbinding_and_rebinding_from_unbound() {
+    let (mut state, mut backend) = fixture();
+
+    // 1) Save failure while unbinding restores the previous native binding and tray display.
+    backend.deny_save();
+    let err = change(&mut state, &mut backend, "").unwrap_err().to_string();
+    assert!(err.contains("shortcut save denied"));
+    assert_eq!(
+        backend.calls,
+        [Call::Unregister(id(OLD)), Call::Save(Action::Flyout), Call::Register(id(OLD))]
+    );
+    backend.assert_consistent();
+
+    // 2) Unregister failure while unbinding leaves DB untouched and re-approves existing key.
+    backend.allow_save();
+    backend.calls.clear();
+    backend.fail_unregister.insert(id(OLD), 1);
+    assert!(change(&mut state, &mut backend, "").is_err());
+    assert_eq!(backend.calls, [Call::Unregister(id(OLD))]);
+    backend.assert_consistent();
+
+    // 3) Unbind cleanly, then fail save while re-binding from unbound: must roll back to unbound.
+    backend.calls.clear();
+    assert_eq!(change(&mut state, &mut backend, "").unwrap(), "");
+    backend.assert_consistent();
+
+    backend.deny_save();
+    backend.calls.clear();
+    let err = change(&mut state, &mut backend, NEW).unwrap_err().to_string();
+    assert!(err.contains("shortcut save denied"));
+    assert_eq!(
+        backend.calls,
+        [Call::Register(id(NEW)), Call::Save(Action::Flyout), Call::Unregister(id(NEW))]
+    );
+    assert!(!state.known.contains_key(&id(NEW)));
+    backend.assert_consistent();
+
+    // 4) If rollback unregister ALSO fails when re-binding from unbound, leftover stays unapproved
+    //    and a subsequent unbind retry cleans it up without rewriting DB.
+    backend.fail_unregister.insert(id(NEW), 1);
+    let err = change(&mut state, &mut backend, NEW).unwrap_err().to_string();
+    assert!(err.contains("shortcut save denied") && err.contains("unregister failed"));
+    assert!(state.known.contains_key(&id(NEW)));
+    assert!(!backend.permits(Action::Flyout, id(NEW)));
+    assert_eq!(backend.displayed[0], None);
+    backend.calls.clear();
+    assert_eq!(change(&mut state, &mut backend, "").unwrap(), "");
+    assert_eq!(backend.calls, [Call::Unregister(id(NEW))]);
+    backend.assert_consistent();
+
+    // 5) Allowing save lets re-binding from unbound succeed cleanly.
+    backend.allow_save();
+    backend.calls.clear();
+    assert_eq!(change(&mut state, &mut backend, NEW).unwrap(), NEW);
+    assert_eq!(backend.calls, [Call::Register(id(NEW)), Call::Save(Action::Flyout)]);
+    backend.assert_consistent();
+}
+
+#[test]
+fn unbinding_frees_key_for_reassignment_to_another_action() {
+    let (mut state, mut backend) = fixture();
+    let new_note_default = Action::NewNote.default_accelerator();
+
+    // Cannot assign Flyout's current key to NewNote while Flyout still holds it.
+    assert!(change_action(&mut state, &mut backend, Action::NewNote, OLD).is_err());
+    assert!(backend.calls.is_empty());
+    backend.assert_consistent();
+
+    // Unbind Flyout -> its former key becomes available to NewNote.
+    assert_eq!(change(&mut state, &mut backend, "").unwrap(), "");
+    backend.calls.clear();
+    assert_eq!(change_action(&mut state, &mut backend, Action::NewNote, OLD).unwrap(), OLD);
+    assert_eq!(
+        backend.calls,
+        [Call::Register(id(OLD)), Call::Unregister(id(new_note_default)), Call::Save(Action::NewNote)]
+    );
+    backend.assert_consistent();
+    assert_eq!(backend.registered.get(&id(OLD)), Some(&Action::NewNote));
+    assert!(backend.permits(Action::NewNote, id(OLD)));
+    assert!(!backend.permits(Action::Flyout, id(OLD)));
+
+    // Flyout now cannot reclaim OLD (duplicate with NewNote), but can bind to NewNote's freed default.
+    backend.calls.clear();
+    assert!(change(&mut state, &mut backend, OLD).is_err());
+    assert!(backend.calls.is_empty());
+    assert_eq!(change(&mut state, &mut backend, new_note_default).unwrap(), new_note_default);
+    backend.assert_consistent();
+
+    // Resume after suspend keeps the swapped layout intact.
+    let saved = read_saved(&backend.conn).unwrap();
+    state.suspend(&mut backend, &saved).unwrap();
+    state.resume(&mut backend, &saved).unwrap();
+    backend.assert_consistent();
+}
+
+#[test]
+fn resume_after_read_error_preserves_unbound_shortcut_from_last_saved() {
+    let (mut state, mut backend) = fixture();
+    let saved = read_saved(&backend.conn).unwrap();
+    state.suspend(&mut backend, &saved).unwrap();
+    assert_eq!(change(&mut state, &mut backend, "").unwrap(), "");
+
+    // Corrupt another shortcut row so resume cannot read DB and must fall back to last_saved.
+    backend
+        .conn
+        .execute("UPDATE settings SET value = 'not-json' WHERE key = 'shortcut.toggleNotes'", [])
+        .unwrap();
+    let read_error = read_saved(&backend.conn).unwrap_err();
+    backend.calls.clear();
+    let _ = state.resume_after_read_error(&mut backend, read_error);
+    assert!(!backend.suspended);
+    assert_eq!(backend.registered.len(), 2);
+    assert!(!backend.registered.contains_key(&id(OLD)));
+    assert_eq!(backend.displayed[0], None);
+    assert!(!backend.permits(Action::Flyout, id(OLD)));
+    assert!(!backend.calls.iter().any(|c| matches!(c, Call::Save(_))));
 }

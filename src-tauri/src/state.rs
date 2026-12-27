@@ -13,6 +13,7 @@ pub struct AppState {
     capture_paused: AtomicBool,
     capture_images: AtomicBool,
     excluded_apps: RwLock<Vec<String>>,
+    app_rules: RwLock<Vec<settings::AppRule>>,
     /// Clipboard sequence-number range `(before, after]` covered by our own last write,
     /// packed as `before << 32 | after` (PRD F2-9). A range rather than a single value,
     /// because emptying and each format set can bump the number. A private clipboard marker
@@ -25,17 +26,36 @@ pub struct AppState {
 
 impl AppState {
     pub fn new(pool: Pool, paths: AppPaths) -> Self {
-        let (capture_images, excluded_apps) = match pool.get() {
-            Ok(conn) => (
-                settings::get_or(&conn, settings::CAPTURE_IMAGES, true).unwrap_or(true),
-                settings::excluded_apps(&conn).unwrap_or_else(|_| {
+        let (capture_images, excluded_apps, app_rules) = match pool.get() {
+            Ok(conn) => {
+                let capture_images = settings::get_or(&conn, settings::CAPTURE_IMAGES, true).unwrap_or(true);
+                let excluded = settings::excluded_apps(&conn).unwrap_or_else(|_| {
                     settings::DEFAULT_EXCLUDED_APPS.iter().map(|s| (*s).to_string()).collect()
-                }),
-            ),
-            Err(_) => (
-                true,
-                settings::DEFAULT_EXCLUDED_APPS.iter().map(|s| (*s).to_string()).collect(),
-            ),
+                });
+                let rules = settings::app_rules(&conn).unwrap_or_else(|_| {
+                    excluded
+                        .iter()
+                        .map(|exe| settings::AppRule {
+                            exe: exe.clone(),
+                            exclude: true,
+                            auto_tag_ids: Vec::new(),
+                        })
+                        .collect()
+                });
+                (capture_images, excluded, rules)
+            }
+            Err(_) => {
+                let excluded: Vec<String> = settings::DEFAULT_EXCLUDED_APPS.iter().map(|s| (*s).to_string()).collect();
+                let rules = excluded
+                    .iter()
+                    .map(|exe| settings::AppRule {
+                        exe: exe.clone(),
+                        exclude: true,
+                        auto_tag_ids: Vec::new(),
+                    })
+                    .collect();
+                (true, excluded, rules)
+            }
         };
         Self {
             pool,
@@ -45,6 +65,7 @@ impl AppState {
             capture_paused: AtomicBool::new(false),
             capture_images: AtomicBool::new(capture_images),
             excluded_apps: RwLock::new(excluded_apps),
+            app_rules: RwLock::new(app_rules),
             self_write_seq: AtomicU64::new(0),
             self_write_token: AtomicU64::new(0),
             paste_target: AtomicIsize::new(0),
@@ -63,9 +84,33 @@ impl AppState {
         self.capture_images.store(enabled, Ordering::Relaxed);
     }
 
+    /// Evaluates a read-only predicate against the cached exclusion list without cloning it.
+    /// Returns `None` if the lock is poisoned so callers fail closed.
+    pub fn with_excluded_apps<T>(&self, check: impl FnOnce(&[String]) -> T) -> Option<T> {
+        self.excluded_apps.read().ok().map(|list| check(&list))
+    }
+
+    /// Evaluates the latest exclusion policy for `source` without cloning the list.
+    /// Fails closed (`privacy_policy_unavailable`) when the lock is poisoned.
+    pub fn exclusion_skip_reason(&self, source: &crate::clipboard::source::SourceApp) -> Option<&'static str> {
+        self.with_excluded_apps(|list| source.exclusion_skip_reason(list))
+            .unwrap_or(Some("privacy_policy_unavailable"))
+    }
+
     #[cfg(test)]
     pub fn is_app_excluded(&self, check: impl FnOnce(&[String]) -> bool) -> bool {
-        self.excluded_apps.read().map_or(true, |list| check(&list))
+        self.with_excluded_apps(check).unwrap_or(true)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn poison_excluded_apps_for_test(&self) {
+        let result = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let _guard = self.excluded_apps.write().unwrap();
+                panic!("synthetic policy lock poison");
+            }).join()
+        });
+        assert!(result.is_err() && self.excluded_apps.is_poisoned());
     }
 
     pub fn capture_health(&self) -> CaptureHealthSnapshot { self.capture_health.snapshot() }
@@ -83,6 +128,28 @@ impl AppState {
         if let Ok(mut guard) = self.excluded_apps.write() {
             *guard = apps;
         }
+    }
+
+    pub fn set_app_rules(&self, rules: Vec<settings::AppRule>) {
+        if let Ok(mut guard) = self.app_rules.write() {
+            *guard = rules;
+        }
+    }
+
+    /// Returns auto-tag IDs configured for the capture's confirmed owner executable.
+    /// Ownerless clips are never attributed to the foreground app.
+    pub fn auto_tag_ids_for_source(&self, source: &crate::clipboard::source::SourceApp) -> Vec<i64> {
+        let Some(exe) = source.exe.as_deref() else {
+            return Vec::new();
+        };
+        let Ok(guard) = self.app_rules.read() else {
+            return Vec::new();
+        };
+        guard
+            .iter()
+            .find(|rule| !rule.exclude && crate::exclusions::same_exe_name(&rule.exe, exe))
+            .map(|rule| rule.auto_tag_ids.clone())
+            .unwrap_or_default()
     }
 
     pub fn is_self_write(&self, seq: u32) -> bool {
@@ -181,5 +248,31 @@ mod tests {
         assert!(state.is_self_write_marker(&latest));
         state.mark_self_write(10, 13);
         assert!(!state.is_self_write(14)); // external generation after releasing our lock
+    }
+
+    #[test]
+    fn exclusion_skip_reason_uses_live_policy_without_cloning_and_fails_closed_on_poison() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = AppPaths::at(dir.path().to_path_buf());
+        paths.ensure().unwrap();
+        let pool = db::open(&paths.db).unwrap();
+        let state = AppState::new(pool, paths);
+        state.set_excluded_apps(vec!["  ÜApp.EXE  ".to_string()]);
+
+        let matched = crate::clipboard::source::SourceApp { exe: Some("üapp.exe".into()), ..Default::default() };
+        let allowed = crate::clipboard::source::SourceApp { exe: Some("notes.exe".into()), ..Default::default() };
+        let unknown = crate::clipboard::source::SourceApp::default();
+
+        assert_eq!(state.exclusion_skip_reason(&matched), Some("excluded_app"));
+        assert_eq!(state.exclusion_skip_reason(&allowed), None);
+        assert_eq!(state.exclusion_skip_reason(&unknown), Some("source_unavailable"));
+
+        state.set_excluded_apps(Vec::new());
+        assert_eq!(state.exclusion_skip_reason(&unknown), None);
+
+        state.poison_excluded_apps_for_test();
+        assert_eq!(state.exclusion_skip_reason(&allowed), Some("privacy_policy_unavailable"));
+        assert!(state.is_app_excluded(|_| false));
+        assert!(state.capture_policy().excluded.is_none());
     }
 }

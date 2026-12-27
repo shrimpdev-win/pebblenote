@@ -59,12 +59,17 @@ pub fn process(app: &AppHandle, cap: Captured) -> AppResult<Ingested> {
 
 /// The whole ingest of one capture as a single `storage::lock` critical section; `announce`
 /// tells the UI about the stored clip before the lock is released.
-fn store(state: &AppState, cap: Captured, announce: impl FnOnce(&'static str, i64)) -> AppResult<Ingested> {
+fn store(state: &AppState, cap: Captured, mut announce: impl FnMut(&'static str, i64)) -> AppResult<Ingested> {
     let storage = crate::storage::lock();
     if state.is_capture_paused() { return Ok(Ingested::Skipped("capture_paused")); }
     // "Clear all history" moved the epoch on under this same lock: this capture was read
     // before it, so storing it now would bring deleted content back.
     if !state.history_epoch.is_current(&storage, cap.epoch) { return Ok(Ingested::Skipped(HISTORY_CLEARED)); }
+    // Re-check the latest exclusion policy under the same storage lock used by exclusion updates
+    // so captures queued before the user excluded an app are dropped with no DB/blob/event effects.
+    if let Some(reason) = state.exclusion_skip_reason(&cap.source) {
+        return Ok(Ingested::Skipped(reason));
+    }
     let blobs = BlobStore::new(&state.paths);
     let src = &cap.source;
     let base = NewClip {
@@ -131,6 +136,22 @@ fn store(state: &AppState, cap: Captured, announce: impl FnOnce(&'static str, i6
             (clips::upsert(&*state.pool.get()?, &clip)?, preview)
         }
     };
+
+    let auto_tag_ids = state.auto_tag_ids_for_source(src);
+    if !auto_tag_ids.is_empty()
+        && let Ok(conn) = state.pool.get()
+    {
+        let mut tagged = false;
+        for tag_id in auto_tag_ids {
+            match crate::db::tags::set_clip_tag(&conn, upserted.id, tag_id, true, cap.at) {
+                Ok(()) => tagged = true,
+                Err(error) => log::debug!("skip auto-tag {tag_id} on clip {}: {error}", upserted.id),
+            }
+        }
+        if tagged {
+            announce("tags://changed", upserted.id);
+        }
+    }
 
     #[cfg(feature = "native-validation")]
     crate::validation::record("ingest_db_commit", serde_json::json!({"id":upserted.id,"capturedAt":cap.at}));
@@ -203,10 +224,14 @@ mod tests {
         clips::list(&conn, &ListQuery { query: Some(query.into()), limit: 50, ..Default::default() }).unwrap()
     }
 
+    fn allowed_source() -> SourceApp {
+        SourceApp { exe: Some("notes.exe".into()), ..Default::default() }
+    }
+
     /// Copies made after the clear are stored, also of the very text that was cleared.
     fn assert_copies_after_the_clear_are_recorded(state: &AppState) {
         for text in ["oldsecret copied before the clear", "newentry copied after the clear"] {
-            let fresh = copied(state, text, SourceApp::default());
+            let fresh = copied(state, text, allowed_source());
             assert_eq!(store(state, fresh, |_, _| {}).unwrap(), Ingested::Stored);
         }
         assert_eq!(found(state, "oldsecret").len(), 1);
@@ -217,7 +242,7 @@ mod tests {
     #[test]
     fn clear_that_gets_the_lock_first_discards_the_capture_waiting_behind_it() {
         let (_dir, state) = profile();
-        let queued = copied(&state, "oldsecret copied before the clear", SourceApp::default());
+        let queued = copied(&state, "oldsecret copied before the clear", allowed_source());
         let outcome = std::thread::scope(|scope| {
             let storage = crate::storage::lock();
             // The worker already has the capture; it can only wait until the clear lets go.
@@ -235,7 +260,7 @@ mod tests {
     #[test]
     fn capture_stored_first_is_removed_by_the_clear_waiting_behind_it() {
         let (_dir, state) = profile();
-        let queued = copied(&state, "oldsecret copied before the clear", SourceApp::default());
+        let queued = copied(&state, "oldsecret copied before the clear", allowed_source());
         std::thread::scope(|scope| {
             let mut clear = None;
             // `announce` runs inside the worker's critical section: the clear starts while the
@@ -323,5 +348,201 @@ mod tests {
         let oversized = dir.path().join("large.gif");
         std::fs::File::create(&oversized).unwrap().set_len(MAX_IMAGE_BYTES as u64 + 1).unwrap();
         assert!(image_file_preview(&store, oversized.to_str().unwrap()).is_none());
+    }
+
+    #[test]
+    fn late_exclusion_blocks_queued_captures_without_history_loss_blobs_or_events() {
+        let (_dir, state) = profile();
+        // Existing history from Sample.exe must survive when Sample.exe is later excluded.
+        let prior = copied(&state, "existing-sample-history", SourceApp { exe: Some("Sample.exe".into()), ..Default::default() });
+        assert_eq!(store(&state, prior, |_, _| {}).unwrap(), Ingested::Stored);
+
+        // Captures read and queued before the user excluded these apps.
+        let queued_text = copied(&state, "queued-after-read-secret", SourceApp { exe: Some("Sample.EXE".into()), ..Default::default() });
+        let gif_bytes = imaging::test_gif(&[[10, 20, 30, 255], [40, 50, 60, 255]]);
+        let queued_image = Captured {
+            payload: Payload::Image { data: ImageData::Png(gif_bytes), origin_url: None },
+            source: SourceApp { exe: Some("üapp.exe".into()), ..Default::default() },
+            at: crate::db::now_ms(),
+            epoch: state.history_epoch.current(),
+        };
+        let queued_ownerless = copied(
+            &state,
+            "queued-ownerless-secret",
+            SourceApp { ownerless: true, foreground_exe: Some("SecretFront.EXE".into()), ..Default::default() },
+        );
+
+        // Exclusion update acquires storage::lock ahead of the waiting ingest worker.
+        let mut announced = 0usize;
+        let text_outcome = std::thread::scope(|scope| {
+            let storage = crate::storage::lock();
+            let worker = scope.spawn(|| {
+                let mut hits = 0usize;
+                let res = store(&state, queued_text, |_, _| { hits += 1; });
+                (res, hits)
+            });
+            state.set_excluded_apps(vec![
+                "sample.exe".into(),
+                "  ÜApp.EXE  ".into(),
+                "secretfront.exe".into(),
+            ]);
+            drop(storage);
+            worker.join().unwrap()
+        });
+        assert_eq!(text_outcome.0.unwrap(), Ingested::Skipped("excluded_app"));
+        assert_eq!(text_outcome.1, 0);
+
+        assert_eq!(store(&state, queued_image, |_, _| { announced += 1; }).unwrap(), Ingested::Skipped("excluded_app"));
+        assert_eq!(store(&state, queued_ownerless, |_, _| { announced += 1; }).unwrap(), Ingested::Skipped("excluded_app"));
+        assert_eq!(announced, 0, "skipped captures must never emit clip events");
+
+        // No blobs or derivative files were written for the skipped queued image.
+        for dir in [&state.paths.blobs, &state.paths.thumbs, &state.paths.previews] {
+            assert_eq!(std::fs::read_dir(dir).unwrap().count(), 0, "unexpected blob artifact in {dir:?}");
+        }
+        // Prior clip remains untouched; none of the queued captures were recorded.
+        assert_eq!(clips::count(&state.pool.get().unwrap()).unwrap(), 1);
+        assert_eq!(found(&state, "existing-sample-history").len(), 1);
+        assert!(found(&state, "queued-after-read-secret").is_empty());
+        assert!(found(&state, "queued-ownerless-secret").is_empty());
+    }
+
+    #[test]
+    fn store_fails_closed_for_unidentifiable_source_and_poisoned_policy() {
+        let (_dir, state) = profile();
+        let mut announced = 0usize;
+
+        // Default exclusion list is non-empty: unidentifiable owned or ownerless captures fail closed.
+        for source in [
+            SourceApp::default(),
+            SourceApp { ownerless: true, foreground_exe: None, ..Default::default() },
+        ] {
+            let cap = copied(&state, "unidentifiable-capture", source);
+            assert_eq!(store(&state, cap, |_, _| { announced += 1; }).unwrap(), Ingested::Skipped("source_unavailable"));
+        }
+        assert_eq!(announced, 0);
+        assert_eq!(clips::count(&state.pool.get().unwrap()).unwrap(), 0);
+
+        // When the exclusion list is empty, an ownerless capture with no foreground exe is allowed.
+        state.set_excluded_apps(Vec::new());
+        let open = copied(&state, "open-ownerless-capture", SourceApp { ownerless: true, foreground_exe: None, ..Default::default() });
+        assert_eq!(store(&state, open, |_, _| { announced += 1; }).unwrap(), Ingested::Stored);
+        assert_eq!(announced, 1);
+
+        // Poisoned policy lock fails closed even for an otherwise allowed app.
+        state.poison_excluded_apps_for_test();
+        let blocked = copied(&state, "after-poison-capture", allowed_source());
+        assert_eq!(
+            store(&state, blocked, |_, _| { announced += 1; }).unwrap(),
+            Ingested::Skipped("privacy_policy_unavailable")
+        );
+        assert_eq!(announced, 1);
+        assert!(found(&state, "after-poison-capture").is_empty());
+    }
+
+    #[test]
+    fn auto_tag_rules_attach_tags_respect_exclusions_ignore_ownerless_and_survive_stale_ids() {
+        let (_dir, state) = profile();
+        let (work_id, code_id, deleted_id) = {
+            let conn = state.pool.get().unwrap();
+            let work = crate::db::tags::create(&conn, "Work", Some("#2563eb"), 100).unwrap();
+            let code = crate::db::tags::create(&conn, "Code", Some("#059669"), 101).unwrap();
+            let deleted = crate::db::tags::create(&conn, "Temp", Some("#d97706"), 102).unwrap();
+            assert!(crate::db::tags::delete(&conn, deleted.id).unwrap());
+            (work.id, code.id, deleted.id)
+        };
+
+        state.set_excluded_apps(vec!["Secret.exe".into()]);
+        state.set_app_rules(vec![
+            crate::db::settings::AppRule {
+                exe: "Code.exe".into(),
+                exclude: false,
+                auto_tag_ids: vec![work_id, code_id],
+            },
+            crate::db::settings::AppRule {
+                exe: "Secret.exe".into(),
+                exclude: true,
+                auto_tag_ids: vec![work_id],
+            },
+            crate::db::settings::AppRule {
+                exe: "StaleOnly.exe".into(),
+                exclude: false,
+                auto_tag_ids: vec![deleted_id],
+            },
+            crate::db::settings::AppRule {
+                exe: "StaleMixed.exe".into(),
+                exclude: false,
+                auto_tag_ids: vec![deleted_id, work_id],
+            },
+        ]);
+
+        // (a) Non-excluded app with auto_tag_ids attaches all tags and announces tags://changed before clip://added.
+        let mut events = Vec::new();
+        let cap = copied(
+            &state,
+            "fn main() { println!(\"hello\"); }",
+            SourceApp { exe: Some("CODE.EXE".into()), ..Default::default() },
+        );
+        assert_eq!(store(&state, cap, |ev, id| events.push((ev, id))).unwrap(), Ingested::Stored);
+        let code_clips = found(&state, "println");
+        assert_eq!(code_clips.len(), 1);
+        assert_eq!(code_clips[0].tag_ids, vec![work_id, code_id]);
+        assert_eq!(events, vec![("tags://changed", code_clips[0].id), ("clip://added", code_clips[0].id)]);
+
+        // (b) Excluded app still skips capture even when auto_tag_ids is non-empty.
+        events.clear();
+        let excluded_cap = copied(
+            &state,
+            "super-secret-token",
+            SourceApp { exe: Some("secret.exe".into()), ..Default::default() },
+        );
+        assert_eq!(
+            store(&state, excluded_cap, |ev, id| events.push((ev, id))).unwrap(),
+            Ingested::Skipped("excluded_app")
+        );
+        assert!(events.is_empty());
+        assert!(found(&state, "super-secret-token").is_empty());
+
+        // (c) Ownerless clips NEVER receive auto-tags from foreground_exe.
+        events.clear();
+        let ownerless_cap = copied(
+            &state,
+            "ownerless-clipboard-entry",
+            SourceApp { ownerless: true, foreground_exe: Some("Code.exe".into()), ..Default::default() },
+        );
+        assert_eq!(store(&state, ownerless_cap, |ev, id| events.push((ev, id))).unwrap(), Ingested::Stored);
+        let ownerless_clips = found(&state, "ownerless-clipboard-entry");
+        assert_eq!(ownerless_clips.len(), 1);
+        assert_eq!(ownerless_clips[0].source_exe, None);
+        assert!(ownerless_clips[0].tag_ids.is_empty());
+        assert_eq!(events, vec![("clip://added", ownerless_clips[0].id)]);
+
+        // (d) Stale/deleted tag IDs never fail capture; valid sibling tags still attach.
+        events.clear();
+        let stale_only_cap = copied(
+            &state,
+            "stale-only-capture",
+            SourceApp { exe: Some("StaleOnly.exe".into()), ..Default::default() },
+        );
+        assert_eq!(store(&state, stale_only_cap, |ev, id| events.push((ev, id))).unwrap(), Ingested::Stored);
+        let stale_only_clips = found(&state, "stale-only-capture");
+        assert_eq!(stale_only_clips.len(), 1);
+        assert!(stale_only_clips[0].tag_ids.is_empty());
+        assert_eq!(events, vec![("clip://added", stale_only_clips[0].id)]);
+
+        events.clear();
+        let stale_mixed_cap = copied(
+            &state,
+            "stale-mixed-capture",
+            SourceApp { exe: Some("StaleMixed.exe".into()), ..Default::default() },
+        );
+        assert_eq!(store(&state, stale_mixed_cap, |ev, id| events.push((ev, id))).unwrap(), Ingested::Stored);
+        let stale_mixed_clips = found(&state, "stale-mixed-capture");
+        assert_eq!(stale_mixed_clips.len(), 1);
+        assert_eq!(stale_mixed_clips[0].tag_ids, vec![work_id]);
+        assert_eq!(
+            events,
+            vec![("tags://changed", stale_mixed_clips[0].id), ("clip://added", stale_mixed_clips[0].id)]
+        );
     }
 }

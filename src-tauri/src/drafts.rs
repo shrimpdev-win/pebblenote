@@ -94,13 +94,38 @@ fn read_commit(paths: &AppPaths, id: i64) -> AppResult<Option<Commit>> {
 
 /// Moves an unusable record into `draft-recovery`, where it stays for manual recovery, so a
 /// single damaged file cannot block loading, saving or closing its note (PRD-0.2 A-03).
-fn set_aside(paths: &AppPaths, path: &std::path::Path, kind: &str, cause: &str) -> AppResult<()> {
+fn set_aside_returning(paths: &AppPaths, path: &std::path::Path, kind: &str, cause: &str) -> AppResult<PathBuf> {
     let recovery = paths.root.join("draft-recovery");
     std::fs::create_dir_all(&recovery)?;
     let kept = crate::recovery::unique_path(&recovery, kind, "json");
     std::fs::rename(path, &kept)?;
     log::warn!("set aside {kind} record {} -> {}: {cause}", path.display(), kept.display());
-    Ok(())
+    Ok(kept)
+}
+
+fn set_aside(paths: &AppPaths, path: &std::path::Path, kind: &str, cause: &str) -> AppResult<()> {
+    set_aside_returning(paths, path, kind, cause).map(|_| ())
+}
+
+/// Copies an unusable record into `draft-recovery` while leaving the original in place, so if
+/// replacing the original fails, startup still observes the original corrupt state (fail closed).
+fn copy_aside(paths: &AppPaths, path: &std::path::Path, kind: &str, cause: &str) -> AppResult<PathBuf> {
+    let recovery = paths.root.join("draft-recovery");
+    std::fs::create_dir_all(&recovery)?;
+    let kept = crate::recovery::unique_path(&recovery, kind, "json");
+    let result: AppResult<()> = (|| {
+        let mut src = std::fs::File::open(path)?;
+        let mut dst = std::fs::OpenOptions::new().write(true).create_new(true).open(&kept)?;
+        std::io::copy(&mut src, &mut dst)?;
+        dst.sync_all()?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = crate::recovery::remove_if_exists(&kept);
+    }
+    result?;
+    log::warn!("preserved {kind} record {} -> {}: {cause}", path.display(), kept.display());
+    Ok(kept)
 }
 
 fn fingerprint(title: &str, content: &Content<'_>) -> AppResult<String> {
@@ -232,10 +257,29 @@ pub fn put(paths: &AppPaths, note: impl Into<NoteIdentity>, session: String, rev
     Ok(Receipt { fingerprint })
 }
 
+/// Handle for a native checkpoint moved into `draft-recovery` before a DB save so the caller
+/// can restore it if the subsequent database write fails.
+pub struct SupersededDraft {
+    original: PathBuf,
+    kept: PathBuf,
+}
+
+impl SupersededDraft {
+    pub fn kept_path(&self) -> &std::path::Path {
+        &self.kept
+    }
+
+    pub fn restore(self) -> AppResult<()> {
+        std::fs::rename(&self.kept, &self.original)?;
+        Ok(())
+    }
+}
+
 /// Before a database save that follows a failed checkpoint (PRD-0.2 A-03): the remaining
 /// record is older than the content being saved, and a remaining record always wins on the
 /// next load, so it is moved aside (kept for manual recovery). Only the note's current
 /// renderer session may do this; if the record cannot be moved, the save must not happen.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn supersede_before_save(paths: &AppPaths, id: i64, session: &str) -> AppResult<()> {
     let target = file(paths, id);
     let current = SESSIONS.lock().unwrap_or_else(|p| p.into_inner()).get(&target).is_some_and(|active| active.id == session);
@@ -249,15 +293,96 @@ pub fn supersede_before_save(paths: &AppPaths, id: i64, session: &str) -> AppRes
     }
 }
 
+/// Like [`supersede_before_save`], but preserves a valid checkpoint for the same note identity
+/// when its `draft.at` is strictly newer than `draft_at`, and returns a rollback handle so the
+/// caller can restore the previous checkpoint if the database write fails.
+pub fn supersede_before_save_for(
+    paths: &AppPaths,
+    note: impl Into<NoteIdentity>,
+    session: &str,
+    draft_at: i64,
+) -> AppResult<Option<SupersededDraft>> {
+    let note = note.into();
+    if draft_at < 0 {
+        return Err(error("Invalid draft timestamp for failed checkpoint save"));
+    }
+    let target = file(paths, note.id);
+    let current = SESSIONS.lock().unwrap_or_else(|p| p.into_inner()).get(&target).is_some_and(|active| active.id == session);
+    if !current {
+        return Err(error("Stale native note checkpoint session"));
+    }
+    match parse_path(&target) {
+        Ok(None) => Ok(None),
+        Err(Unreadable::Io(e)) => Err(e),
+        Ok(Some(checkpoint))
+            if checkpoint.note_id == note.id
+                && checkpoint.note_created_at == note.created_at
+                && checkpoint.draft.at > draft_at =>
+        {
+            Ok(None)
+        }
+        Ok(Some(_)) | Err(Unreadable::Invalid(_)) => {
+            let kept = set_aside_returning(paths, &target, "superseded-note", "database save after a failed checkpoint")?;
+            Ok(Some(SupersededDraft { original: target, kept }))
+        }
+    }
+}
+
+/// Records a commit watermark after a database save whose native checkpoint failed
+/// and was superseded, so a stale browser draft whose removal was lost on process
+/// death cannot resurrect already-saved content over later edits.
+/// When an existing commit file is corrupt, preserves a copy in `draft-recovery` without
+/// removing the corrupt file first so a failed replacement keeps `local_after` fail-closed (`None`).
+pub fn record_commit_watermark(paths: &AppPaths, note: impl Into<NoteIdentity>, at: i64) -> AppResult<()> {
+    record_commit_watermark_with(paths, note, at, crate::recovery::atomic_write)
+}
+
+fn record_commit_watermark_with<W>(
+    paths: &AppPaths,
+    note: impl Into<NoteIdentity>,
+    at: i64,
+    write: W,
+) -> AppResult<()>
+where
+    W: FnOnce(&std::path::Path, &[u8]) -> AppResult<()>,
+{
+    let note = note.into();
+    if at < 0 { return Err(error("Invalid native checkpoint commit watermark")); }
+    let target = commit_file(paths, note.id);
+    let (previous, preserved_copy) = match parse_commit(paths, note.id) {
+        Ok(commit) => (commit, None),
+        Err(Unreadable::Io(e)) => return Err(e),
+        Err(Unreadable::Invalid(cause)) => {
+            let kept = copy_aside(paths, &target, "unreadable-commit", &cause)?;
+            (None, Some(kept))
+        }
+    };
+    let next_at = previous
+        .filter(|marker| !marker.retired && marker.note_created_at == note.created_at)
+        .map_or(at, |marker| marker.at.max(at));
+    let marker = Commit { note_id: note.id, note_created_at: note.created_at, at: next_at, retired: false };
+    let bytes = serde_json::to_vec(&marker)?;
+    if let Err(write_error) = write(&target, &bytes) {
+        if let Some(kept) = preserved_copy {
+            let _ = crate::recovery::remove_if_exists(&kept);
+        }
+        return Err(write_error);
+    }
+    Ok(())
+}
+
 /// An older DB acknowledgement must not erase a newer recovery snapshot.
 pub fn clear_saved(paths: &AppPaths, id: i64, title: &str, content: &Content<'_>) -> AppResult<()> {
     let target = file(paths, id);
     let acknowledged = fingerprint(title, content)?;
     if let Some(checkpoint) = read_path(&target)?.filter(|checkpoint| checkpoint.fingerprint == acknowledged) {
-        read_commit(paths, id)?;
+        let previous = read_commit(paths, id)?;
+        let next_at = previous
+            .filter(|marker| !marker.retired && marker.note_created_at == checkpoint.note_created_at)
+            .map_or(checkpoint.draft.at, |marker| marker.at.max(checkpoint.draft.at));
         // Commit the watermark before removal. A browser-process kill can lose a
         // localStorage removal and otherwise resurrect an older cached snapshot.
-        let marker = Commit { note_id: id, note_created_at: checkpoint.note_created_at, at: checkpoint.draft.at, retired: false };
+        let marker = Commit { note_id: id, note_created_at: checkpoint.note_created_at, at: next_at, retired: false };
         crate::recovery::atomic_write(&commit_file(paths, id), &serde_json::to_vec(&marker)?)?;
         crate::recovery::remove_if_exists(&target)?;
     }
@@ -312,9 +437,9 @@ pub fn referenced_blobs(paths: &AppPaths) -> AppResult<HashSet<String>> {
     Ok(hashes)
 }
 
-/// After every editor has saved, preserve old records outside the active namespace
-/// before publishing a restore. A crash can never replay them over the restored DB.
-pub fn archive_before_restore(paths: &AppPaths) -> AppResult<()> {
+/// Read-only preflight check before staging a restore: fails closed if any existing
+/// draft or commit watermark is unreadable without mutating or invalidating anything.
+pub fn validate_before_restore(paths: &AppPaths) -> AppResult<()> {
     referenced_blobs(paths)?;
     let commits = paths.root.join("draft-commits");
     match std::fs::read_dir(&commits) {
@@ -329,17 +454,81 @@ pub fn archive_before_restore(paths: &AppPaths) -> AppResult<()> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {},
         Err(error) => return Err(error.into()),
     }
-    // Browser localStorage has no database generation. Its previous cache must
-    // never be replayed over a restored database, even when deletion was volatile.
-    crate::recovery::atomic_write(&paths.root.join("draft-local-invalidated"), b"native checkpoint recovery only after restore\n")?;
-    let recovery = paths.root.join("draft-recovery");
-    std::fs::create_dir_all(&recovery)?;
-    for (source, stem) in [(directory(paths), "before-restore-drafts"), (commits, "before-restore-commits")] {
-        if source.try_exists()? {
-            std::fs::rename(source, crate::recovery::unique_path(&recovery, stem, "dir"))?;
-        }
-    }
     Ok(())
+}
+
+/// Reversible handle for draft archival during restore staging. If promoting
+/// `restore-pending.db` fails, `rollback()` restores archived directories and removes
+/// `draft-local-invalidated` only when this archival newly created it.
+pub struct RestoreArchive {
+    moved: Vec<(PathBuf, PathBuf)>,
+    invalidated_path: PathBuf,
+    created_invalidated: bool,
+}
+
+impl RestoreArchive {
+    pub fn rollback(self) -> AppResult<()> {
+        let mut errors: Vec<String> = Vec::new();
+        if self.created_invalidated
+            && let Err(e) = crate::recovery::remove_if_exists(&self.invalidated_path)
+        {
+            errors.push(format!("remove {}: {e}", self.invalidated_path.display()));
+        }
+        for (source, archived) in self.moved.into_iter().rev() {
+            if let Err(e) = std::fs::rename(&archived, &source) {
+                errors.push(format!("restore {} -> {}: {e}", archived.display(), source.display()));
+            }
+        }
+        if !errors.is_empty() {
+            return Err(error(format!("Restore archive rollback failed: {}", errors.join("; "))));
+        }
+        Ok(())
+    }
+}
+
+/// Archives active drafts and commit watermarks and marks local browser recovery invalidated,
+/// rolling back all partial filesystem mutations on any error.
+pub fn archive_before_restore_reversible(paths: &AppPaths) -> AppResult<RestoreArchive> {
+    validate_before_restore(paths)?;
+    let commits = paths.root.join("draft-commits");
+    let recovery = paths.root.join("draft-recovery");
+    let invalidated_path = paths.root.join("draft-local-invalidated");
+    let invalidated_existed = invalidated_path.try_exists()?;
+    std::fs::create_dir_all(&recovery)?;
+
+    let mut archive = RestoreArchive {
+        moved: Vec::with_capacity(2),
+        invalidated_path,
+        created_invalidated: false,
+    };
+    let step: AppResult<()> = (|| {
+        for (source, stem) in [(directory(paths), "before-restore-drafts"), (commits, "before-restore-commits")] {
+            if source.try_exists()? {
+                let dest = crate::recovery::unique_path(&recovery, stem, "dir");
+                std::fs::rename(&source, &dest)?;
+                archive.moved.push((source, dest));
+            }
+        }
+        // Browser localStorage has no database generation. Its previous cache must
+        // never be replayed over a restored database, even when deletion was volatile.
+        crate::recovery::atomic_write(&archive.invalidated_path, b"native checkpoint recovery only after restore\n")?;
+        archive.created_invalidated = !invalidated_existed;
+        Ok(())
+    })();
+    if let Err(primary) = step {
+        if let Err(rollback_error) = archive.rollback() {
+            return Err(error(format!("{primary}; {rollback_error}")));
+        }
+        return Err(primary);
+    }
+    Ok(archive)
+}
+
+/// After every editor has saved, preserve old records outside the active namespace
+/// before publishing a restore. A crash can never replay them over the restored DB.
+#[cfg(test)]
+pub fn archive_before_restore(paths: &AppPaths) -> AppResult<()> {
+    archive_before_restore_reversible(paths).map(|_| ())
 }
 
 #[cfg(test)]
@@ -592,5 +781,36 @@ mod tests {
         std::fs::write(&marker, b"malformed commit").unwrap();
         assert!(purge_note(&conn, &paths, note.id).is_err());
         assert!(db::notes::get(&conn, note.id).unwrap().is_some());
+    }
+
+    #[test]
+    fn failed_corrupt_watermark_replacement_preserves_fail_closed_local_after() {
+        let (_temp, paths, _pool, note) = fixture();
+        let commits_dir = paths.root.join("draft-commits");
+        std::fs::create_dir_all(&commits_dir).unwrap();
+        let marker = commit_file(&paths, note.id);
+        std::fs::write(&marker, b"{corrupt-watermark").unwrap();
+
+        // Simulate atomic_write failure after preserving the corrupt watermark file.
+        let err = record_commit_watermark_with(&paths, &note, 300, |_path, _bytes| {
+            Err(error("injected disk full during watermark replacement"))
+        });
+        assert!(err.is_err());
+        assert_eq!(std::fs::read(&marker).unwrap(), b"{corrupt-watermark", "corrupt watermark must remain in place on failed replacement");
+        let recovery_count = std::fs::read_dir(paths.root.join("draft-recovery")).unwrap().count();
+        assert_eq!(recovery_count, 0, "failed replacement must clean up duplicate preserved copy");
+
+        // Opening the note must still treat the watermark as lost (None), never fail-open Some(0).
+        let reopened = open(&paths, &note, "after-failed-replace").unwrap();
+        assert_eq!(reopened.local_after, None);
+        assert_eq!(std::fs::read_dir(paths.root.join("draft-recovery")).unwrap().count(), 1);
+
+        // On successful replacement of a corrupt watermark, original bytes are preserved and watermark updates.
+        std::fs::write(&marker, b"{corrupt-watermark-2").unwrap();
+        record_commit_watermark(&paths, &note, 400).unwrap();
+        assert_eq!(open(&paths, &note, "after-success").unwrap().local_after, Some(400));
+        let preserved: Vec<Vec<u8>> = std::fs::read_dir(paths.root.join("draft-recovery")).unwrap()
+            .map(|e| std::fs::read(e.unwrap().path()).unwrap()).collect();
+        assert!(preserved.iter().any(|b| b == b"{corrupt-watermark-2"));
     }
 }

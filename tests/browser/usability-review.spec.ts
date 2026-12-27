@@ -262,7 +262,7 @@ test("settings retain an excluded app after a failed save and clear it only afte
     const invoke = target.__TAURI_INTERNALS__.invoke.bind(target.__TAURI_INTERNALS__);
     target.__auditFailSaving = true;
     target.__TAURI_INTERNALS__.invoke = (cmd: string, args: any = {}) => {
-      if (cmd === "settings_update" && target.__auditFailSaving) return Promise.reject(new Error("injected_settings_write_error"));
+      if (cmd === "set_app_exclusion" && target.__auditFailSaving) return Promise.reject(new Error("injected_settings_write_error"));
       return invoke(cmd, args);
     };
   });

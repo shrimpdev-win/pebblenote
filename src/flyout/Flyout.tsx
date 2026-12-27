@@ -2,7 +2,7 @@ import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useT, type Key } from "../i18n";
-import { api, blobUrl, settingsApi, type AppSettings, type Clip, type ClipStats, type ClipboardTabDisplay, type Tab } from "../lib/api";
+import { api, blobUrl, settingsApi, type AppSettings, type Clip, type ClipStats, type ClipboardTabDisplay, type Tab, type Tag, type TagFilter } from "../lib/api";
 import { isComposingKey } from "../lib/keyboard";
 import { LatestOnly } from "../lib/latestOnly";
 import { usePagedList } from "../lib/usePagedList";
@@ -11,9 +11,14 @@ import { SelectionBar } from "../lib/SelectionBar";
 import { uiZoom } from "../lib/theme";
 import { WindowControlIcon } from "../lib/WindowControlIcon";
 import { ClipCard } from "./ClipCard";
+import { ClipDetailModal } from "./ClipDetailModal";
+import { ClipTagPopover } from "./ClipTagPopover";
+import { TAG_COLORS } from "./TagPanel";
+import { UpdateNotice } from "./UpdateNotice";
 import { ContextMenu, clipMenu, type MenuEntry } from "./ContextMenu";
 import styles from "./Flyout.module.css";
 import { errorText } from "../lib/errors";
+import { hasExcludedApp, validateSourceExe } from "../lib/exclusions";
 import { IconLabel } from "../lib/IconLabel";
 import { acceleratorLabels } from "../lib/shortcutLabels";
 
@@ -31,11 +36,14 @@ const UNDO_MS = 5000;
 const IMAGE_HOVER_MS = 225;
 /** Allow enough time to read the manual-paste instructions. */
 const FALLBACK_TOAST_MS = 2600;
+/** Allow enough time to read app-exclusion confirmation and retention note. */
+const EXCLUDE_TOAST_MS = 4500;
 const EMPTY_CLIPS: Clip[] = [];
 /** Tells a deleted row from a later one: SQLite gives the highest deleted id to the next new clip. */
 const rowKey = (clip: Clip) => `${clip.id}:${clip.createdAt}`;
 const RESIZE_DIRECTIONS = ["North", "NorthEast", "East", "SouthEast", "South", "SouthWest", "West", "NorthWest"] as const;
 const emptyPinnedFilters = (): Record<Tab, boolean> => ({ all: false, text: false, image: false, link: false });
+const EMPTY_TAG_FILTER: TagFilter = { tagIds: [], untaggedOnly: false };
 
 const hasImage = (c: Clip | undefined) => !!c?.blobHash && (c.kind === "image" || c.kind === "files");
 
@@ -70,13 +78,23 @@ export default function Flyout() {
   const [shownReset, setShownReset] = useState(0);
   const [tab, setTab] = useState<Tab>("all");
   const [tabDisplay, setTabDisplay] = useState<ClipboardTabDisplay>("text");
+  const excludedAppsRef = useRef<string[] | null>(null);
+  const excludedGeneration = useRef(0);
+  const excludeBusyRef = useRef(false);
   const [pinnedFilters, setPinnedFilters] = useState(emptyPinnedFilters);
   const pinnedOnly = pinnedFilters[tab];
   const pinnedOnlyRef = useRef(pinnedOnly);
   pinnedOnlyRef.current = pinnedOnly;
+  const [tags, setTags] = useState<Tag[]>([]);
+  const [tagFilter, setTagFilter] = useState<TagFilter>(EMPTY_TAG_FILTER);
+  const [tagPanelOpen, setTagPanelOpen] = useState(false);
+  const [bulkPanelOpen, setBulkPanelOpen] = useState(false);
+  const [tagPopover, setTagPopover] = useState<{ x: number; y: number; clipIds: number[] } | null>(null);
+  const tagMap = useMemo(() => new Map(tags.map((tag) => [tag.id, tag])), [tags]);
+  const tagFilterActive = tagFilter.untaggedOnly || tagFilter.tagIds.length > 0;
   const list = usePagedList(
-    JSON.stringify([query, tab, pinnedOnly, shownReset]),
-    (offset, limit) => searchGate.current!.run(() => api.clipsPage(query, tab, offset, limit, pinnedOnly)),
+    JSON.stringify([query, tab, pinnedOnly, tagFilter.untaggedOnly, tagFilter.tagIds, shownReset]),
+    (offset, limit) => searchGate.current!.run(() => api.clipsPage(query, tab, offset, limit, pinnedOnly, tagFilter)),
     nativeVisible,
   );
   // Clips deleted within the last few seconds stay in the database until the undo window ends.
@@ -110,7 +128,11 @@ export default function Flyout() {
   if (!loading && !error) settledRows.current = items;
   const staleRows = loading && items.length === 0 ? settledRows.current : EMPTY_CLIPS;
   const { nextOffset, controller } = list;
-  const selection = useSelection(JSON.stringify([query, tab, pinnedOnly, shownReset]), items.map((item) => item.id), !loading && !error);
+  const selection = useSelection(
+    JSON.stringify([query, tab, pinnedOnly, tagFilter.untaggedOnly, tagFilter.tagIds, shownReset]),
+    items.map((item) => item.id),
+    !loading && !error,
+  );
   const selectionRef = useRef(selection);
   selectionRef.current = selection;
   const [bulkBusy, setBulkBusy] = useState(false);
@@ -158,7 +180,7 @@ export default function Flyout() {
   const hoverTimer = useRef<number | undefined>(undefined);
   const hoverLoader = useRef<HTMLImageElement | null>(null);
   const hoverBlocked = useRef(false);
-  hoverBlocked.current = !!menu || !!preview || loading;
+  hoverBlocked.current = !!menu || !!preview || !!tagPopover || loading;
   const cancelImageHover = useCallback(() => {
     window.clearTimeout(hoverTimer.current);
     hoverTimer.current = undefined;
@@ -225,7 +247,7 @@ export default function Flyout() {
     }, IMAGE_HOVER_MS);
   }, [cancelImageHover]);
 
-  useEffect(cancelImageHover, [query, tab, pinnedOnly, menu, preview, items, cancelImageHover]);
+  useEffect(cancelImageHover, [query, tab, pinnedOnly, tagFilter, menu, preview, tagPopover, items, cancelImageHover]);
   useEffect(() => {
     const visibilityChanged = () => { if (document.hidden) cancelImageHover(); };
     window.addEventListener("blur", cancelImageHover);
@@ -265,11 +287,14 @@ export default function Flyout() {
     let disposed = false;
     let receivedChange = false;
     const apply = (settings: AppSettings) => {
-      if (!disposed) setTabDisplay(settings.clipboardTabDisplay === "icon" ? "icon" : "text");
+      if (disposed) return;
+      setTabDisplay(settings.clipboardTabDisplay === "icon" ? "icon" : "text");
+      excludedAppsRef.current = settings.excludedApps;
     };
     const off = listen<AppSettings>("settings://changed", (event) => {
       cancelImageHover();
       receivedChange = true;
+      excludedGeneration.current++;
       apply(event.payload);
     });
     void off.then(() => settingsApi.getAll()).then((settings) => {
@@ -325,6 +350,13 @@ export default function Flyout() {
     void getCurrentWindow().startResizeDragging(direction).catch((error) => showToast(errorText(error), ERROR_TOAST_MS));
   };
 
+  const refreshTags = useCallback(() => {
+    if (!nativeVisibleRef.current) return;
+    api.tagsList().then((value) => {
+      if (nativeVisibleRef.current && Array.isArray(value)) setTags(value);
+    }).catch(() => { /* Keep existing tag list if unavailable. */ });
+  }, []);
+
   const refreshStats = useCallback(() => {
     if (!nativeVisibleRef.current) { dataDirty.current = true; return; }
     const request = ++statsGeneration.current;
@@ -333,7 +365,8 @@ export default function Flyout() {
     }).catch((error) => {
       if (nativeVisibleRef.current && request === statsGeneration.current) showToast(errorText(error), ERROR_TOAST_MS);
     });
-  }, [showToast]);
+    refreshTags();
+  }, [showToast, refreshTags]);
   const reload = useCallback(() => {
     if (!nativeVisibleRef.current) { dataDirty.current = true; return; }
     dataDirty.current = false;
@@ -343,7 +376,7 @@ export default function Flyout() {
 
   useEffect(() => {
     setSelectedId(null);
-  }, [query, tab, pinnedOnly]);
+  }, [query, tab, pinnedOnly, tagFilter]);
 
   useEffect(() => {
     setSelectedId((id) => items.some((item) => item.id === id) ? id : items[0]?.id ?? null);
@@ -367,6 +400,18 @@ export default function Flyout() {
     const subs = [
       listen("clip://added", reloadSoon),
       listen("clip://updated", reloadSoon),
+      listen("tags://changed", () => { if (!disposed) refreshTags(); }),
+      listen<{ open: boolean }>("tagpanel://state", (event) => {
+        if (!disposed) setTagPanelOpen(Boolean(event.payload?.open));
+      }),
+      listen<TagFilter>("tagpanel://filter", (event) => {
+        if (!disposed && event.payload) {
+          setTagFilter({
+            tagIds: Array.isArray(event.payload.tagIds) ? event.payload.tagIds : [],
+            untaggedOnly: Boolean(event.payload.untaggedOnly),
+          });
+        }
+      }),
       listen<{ ids: number[] }>("clip://removed", (e) => {
         if (disposed) return;
         if (selectedIdRef.current !== null && e.payload.ids.includes(selectedIdRef.current)) {
@@ -386,6 +431,9 @@ export default function Flyout() {
         controller.cancel();
         window.clearTimeout(refreshTimer);
         refreshTimer = undefined;
+        setTagPopover(null);
+        setTagPanelOpen(false);
+        setBulkPanelOpen(false);
         cancelImageHover();
       }),
       listen<{ reset?: boolean } | null>("flyout://shown", (event) => {
@@ -407,6 +455,8 @@ export default function Flyout() {
         setQuery("");
         setTab("all");
         setPinnedFilters(emptyPinnedFilters());
+        setTagFilter(EMPTY_TAG_FILTER);
+        setTagPopover(null);
         setSelectedId(null);
         setPreview(null);
         setMenu(null);
@@ -429,7 +479,7 @@ export default function Flyout() {
       window.clearTimeout(refreshTimer);
       subs.forEach((p) => p.then((off) => off()));
     };
-  }, [reload, controller, showToast, cancelImageHover, refreshStats]);
+  }, [reload, controller, showToast, cancelImageHover, refreshStats, refreshTags]);
 
   useEffect(() => {
     const el = sentinelRef.current;
@@ -645,6 +695,26 @@ export default function Flyout() {
     }
   }, [showToast]);
 
+  const excludeApp = useCallback(async (clip: Clip | undefined) => {
+    const exe = validateSourceExe(clip?.sourceExe);
+    if (!exe || excludeBusyRef.current) return;
+    excludeBusyRef.current = true;
+    const alreadyExcluded = excludedAppsRef.current !== null && hasExcludedApp(excludedAppsRef.current, exe);
+    const generation = excludedGeneration.current;
+    try {
+      const updated = await settingsApi.setAppExclusion(exe, true);
+      if (generation === excludedGeneration.current) excludedAppsRef.current = updated;
+      showToast(
+        t(alreadyExcluded ? "flyout.toast.appAlreadyExcluded" : "flyout.toast.appExcluded", { app: exe }),
+        EXCLUDE_TOAST_MS,
+      );
+    } catch (e) {
+      showToast(errorText(e), ERROR_TOAST_MS);
+    } finally {
+      excludeBusyRef.current = false;
+    }
+  }, [showToast, t]);
+
   const saveSelection = async () => {
     if (bulkRunning.current || !selection.ids.size) return;
     bulkRunning.current = true;
@@ -657,8 +727,130 @@ export default function Flyout() {
     finally { bulkRunning.current = false; setBulkBusy(false); }
   };
 
+  const updateTagFilter = useCallback((next: TagFilter) => {
+    setTagFilter(next);
+    void api.tagPanelSetFilter(next).catch(() => { /* Browser mocks without tag panel keep local state. */ });
+  }, []);
+
+  const toggleTagPanel = useCallback(() => {
+    const next = !tagPanelOpen;
+    setTagPanelOpen(next);
+    void api.tagPanelToggle(next)
+      .then((open) => { if (typeof open === "boolean") setTagPanelOpen(open); })
+      .catch((e) => { setTagPanelOpen(false); showToast(errorText(e), ERROR_TOAST_MS); });
+  }, [tagPanelOpen, showToast]);
+
+  const toggleClipsTag = useCallback(async (clipIds: number[], tagId: number, assigned: boolean) => {
+    if (clipIds.length === 1) {
+      const updated = await api.clipTagToggle(clipIds[0], tagId, assigned);
+      if (updated && preview?.id === updated.id) setPreview(updated);
+    } else if (clipIds.length > 1) {
+      await api.clipsTagMany(clipIds, tagId, assigned);
+    }
+    const tagName = tagMap.get(tagId)?.name;
+    if (tagName) showToast(t(assigned ? "tags.toast.assigned" : "tags.toast.unassigned", { name: tagName }));
+    refreshTags();
+    reload();
+  }, [preview, tagMap, showToast, t, refreshTags, reload]);
+
+  const createAndAssignTag = useCallback(async (clipIds: number[], name: string) => {
+    const color = TAG_COLORS[tags.length % TAG_COLORS.length];
+    const created = await api.tagCreate(name, color);
+    setTags((prev) => (prev.some((x) => x.id === created.id) ? prev : [...prev, created]));
+    if (clipIds.length === 1) {
+      const updated = await api.clipTagToggle(clipIds[0], created.id, true);
+      if (updated && preview?.id === updated.id) setPreview(updated);
+    } else if (clipIds.length > 1) {
+      await api.clipsTagMany(clipIds, created.id, true);
+    }
+    showToast(t("tags.toast.createdAndAssigned", { name: created.name }));
+    refreshTags();
+    reload();
+  }, [tags.length, preview, showToast, t, refreshTags, reload]);
+
+  const bulkHandlersRef = useRef({
+    all: () => {},
+    clear: () => {},
+    done: () => {},
+    zip: () => {},
+    pin: () => {},
+    unpin: () => {},
+    del: () => {},
+    tagToggle: (_tagId: number, _assigned: boolean) => {},
+    tagCreateAndAssign: (_name: string) => {},
+  });
+  bulkHandlersRef.current = {
+    all: () => { if (!bulkBusy) selection.all(); },
+    clear: () => { if (!bulkBusy) selection.clear(); },
+    done: () => { if (!bulkBusy) selection.finish(); },
+    zip: () => { void saveSelection(); },
+    pin: () => { void pinSelection(true); },
+    unpin: () => { void pinSelection(false); },
+    del: () => { if (!bulkBusy) removeSelection(); },
+    tagToggle: (tagId: number, assigned: boolean) => {
+      const ids = [...selection.ids];
+      if (!ids.length || bulkRunning.current) return;
+      void toggleClipsTag(ids, tagId, assigned).catch((e) => showToast(errorText(e), ERROR_TOAST_MS));
+    },
+    tagCreateAndAssign: (name: string) => {
+      const ids = [...selection.ids];
+      if (!ids.length || bulkRunning.current) return;
+      void createAndAssignTag(ids, name).catch((e) => showToast(errorText(e), ERROR_TOAST_MS));
+    },
+  };
+
+  useEffect(() => {
+    let disposed = false;
+    const sub = listen<{ action: string; tagId?: number | null; assigned?: boolean | null; tagName?: string | null }>(
+      "bulkpanel://action",
+      (event) => {
+        if (disposed || !event.payload) return;
+        const h = bulkHandlersRef.current;
+        switch (event.payload.action) {
+          case "all": h.all(); break;
+          case "clear": h.clear(); break;
+          case "done": h.done(); break;
+          case "zip": h.zip(); break;
+          case "pin": h.pin(); break;
+          case "unpin": h.unpin(); break;
+          case "delete": h.del(); break;
+          case "tagToggle":
+            if (typeof event.payload.tagId === "number") {
+              h.tagToggle(event.payload.tagId, Boolean(event.payload.assigned));
+            }
+            break;
+          case "tagCreateAndAssign":
+            if (typeof event.payload.tagName === "string" && event.payload.tagName.trim()) {
+              h.tagCreateAndAssign(event.payload.tagName);
+            }
+            break;
+        }
+      },
+    );
+    return () => { disposed = true; void sub.then((off) => off()).catch(() => {}); };
+  }, []);
+
+  const selectedIdsList = useMemo(() => [...selection.ids], [selection.ids]);
+  useEffect(() => {
+    let cancelled = false;
+    const active = nativeVisible && selection.active;
+    void api.bulkPanelSync({
+      active,
+      count: selectedIdsList.length,
+      available: items.length,
+      busy: bulkBusy,
+      selectedIds: selectedIdsList,
+    }).then((opened) => {
+      if (!cancelled) setBulkPanelOpen(opened === true);
+    }).catch(() => {
+      if (!cancelled) setBulkPanelOpen(false);
+    });
+    return () => { cancelled = true; };
+  }, [nativeVisible, selection.active, selectedIdsList, items.length, bulkBusy]);
+
   const openMenu = useCallback((clip: Clip, e: { clientX: number; clientY: number }) => {
     const run = (p: Promise<unknown>) => p.catch((err) => showToast(errorText(err), ERROR_TOAST_MS));
+    setTagPopover(null);
     setMenu({
       x: e.clientX,
       y: e.clientY,
@@ -669,15 +861,17 @@ export default function Flyout() {
         copyPath: () => copyPath(clip),
         copyImageText: () => copyImageText(clip),
         togglePin: () => togglePin(clip),
+        manageTags: () => setTagPopover({ x: e.clientX, y: e.clientY, clipIds: [clip.id] }),
         toNote: () => toNote(clip),
         preview: () => setPreview(clip),
         saveFile: () => saveFile(clip),
         pasteAsFile: () => pasteAsFile(clip),
         openLink: () => run(api.clipOpenLink(clip.id)),
+        excludeApp: () => void excludeApp(clip),
         remove: () => remove(clip),
       }),
     });
-  }, [paste, pastePlain, copy, copyPath, copyImageText, togglePin, toNote, saveFile, pasteAsFile, remove, showToast]);
+  }, [paste, pastePlain, copy, copyPath, copyImageText, togglePin, toNote, saveFile, pasteAsFile, excludeApp, remove, showToast]);
 
   const onKeyDown = (e: KeyboardEvent) => {
     // Windows/capture shortcuts must never fall through to clip actions.
@@ -786,7 +980,7 @@ export default function Flyout() {
         e.preventDefault();
         undoDelete();
         break;
-      case plain && e.key === " " && !inputHasText && hasImage(current):
+      case plain && e.key === " " && !inputHasText && !!current:
         e.preventDefault();
         setPreview(current ?? null);
         break;
@@ -839,6 +1033,7 @@ export default function Flyout() {
                   })
                 : ""}
             </small>
+            <UpdateNotice visible={nativeVisible} onDismiss={() => inputRef.current?.focus()} />
             <button
               type="button"
               className={`${styles.headBtn} ${pinned ? styles.on : ""}`}
@@ -914,32 +1109,109 @@ export default function Flyout() {
               </button>
             ))}
           </nav>
-          <button
-            type="button"
-            role="switch"
-            aria-checked={pinnedOnly}
-            aria-controls="clip-list"
-            className={`${styles.pinnedFilter} ${pinnedOnly ? styles.pinnedFilterOn : ""}`}
-            onClick={() => setPinnedFilters((filters) => ({ ...filters, [tab]: !filters[tab] }))}
-          >
-            <span className={styles.filterTrack} aria-hidden="true"><span /></span>
-            <span>{t("flyout.pinnedOnly")}</span>
-          </button>
+          <div className={styles.filterTools}>
+            <button
+              type="button"
+              className={`${styles.filterIconBtn} ${tagPanelOpen || tagFilterActive ? styles.filterIconBtnOn : ""}`}
+              aria-label={t("tags.openPanel")}
+              aria-pressed={tagPanelOpen}
+              title={tagFilter.untaggedOnly
+                ? `${t("tags.openPanel")} (${t("tags.untaggedShort")})`
+                : tagFilter.tagIds.length > 0
+                  ? `${t("tags.openPanel")} (${tagFilter.tagIds.length})`
+                  : t("tags.openPanel")}
+              onClick={toggleTagPanel}
+            >
+              <svg aria-hidden="true" focusable="false" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
+                <path d="M12 2H2v10l9.29 9.29a1 1 0 0 0 1.41 0l6.59-6.59a1 1 0 0 0 0-1.41Z" />
+                <circle cx="7" cy="7" r="1.5" fill="currentColor" stroke="none" />
+              </svg>
+              {tagFilterActive && (
+                <span className={styles.filterIconBadge} aria-hidden="true">
+                  {tagFilter.untaggedOnly ? "•" : tagFilter.tagIds.length}
+                </span>
+              )}
+            </button>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={pinnedOnly}
+              aria-controls="clip-list"
+              title={t("flyout.pinnedOnly")}
+              className={`${styles.pinnedFilter} ${pinnedOnly ? styles.pinnedFilterOn : ""}`}
+              onClick={() => setPinnedFilters((filters) => ({ ...filters, [tab]: !filters[tab] }))}
+            >
+              <span className={styles.filterTrack} aria-hidden="true"><span /></span>
+              <span className={styles.pinnedFilterLabel}>{t("flyout.pinnedOnly")}</span>
+            </button>
+            <button
+              type="button"
+              className={`${styles.filterIconBtn} ${selection.active ? styles.filterIconBtnOn : ""}`}
+              aria-label={selection.active ? t("selection.done") : t("selection.start")}
+              aria-pressed={selection.active}
+              title={selection.active ? t("selection.done") : t("selection.start")}
+              disabled={bulkBusy || (!selection.active && !items.length)}
+              onClick={() => {
+                if (selection.active) selection.finish();
+                else selection.start();
+              }}
+            >
+              <svg aria-hidden="true" focusable="false" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
+                <rect x="3" y="4" width="6" height="6" rx="1.2" />
+                <path d="m4.7 7 1.1 1.1 2-2.2" />
+                <path d="M12.5 7H21" />
+                <rect x="3" y="14" width="6" height="6" rx="1.2" />
+                <path d="M12.5 17H21" />
+              </svg>
+              {selection.active && selection.ids.size > 0 && (
+                <span className={styles.filterIconBadge} aria-hidden="true">
+                  {selection.ids.size}
+                </span>
+              )}
+            </button>
+          </div>
           </div>
         </header>
 
-        <SelectionBar className={styles.selectionBar} selection={selection} available={items.length} busy={bulkBusy}>
-          <button type="button" onClick={() => void saveSelection()}>{t("selection.downloadZip")}</button>
-          <button type="button" onClick={() => void pinSelection(true)}>{t("selection.pin")}</button>
-          <button type="button" onClick={() => void pinSelection(false)}>{t("selection.unpin")}</button>
-          <button type="button" onClick={removeSelection}>{t("selection.delete")}</button>
-        </SelectionBar>
+        {tagFilterActive && (
+          <div className={styles.activeTagBar}>
+            {tagFilter.untaggedOnly ? (
+              <span className={styles.activeTagChip}>{t("tags.untaggedOnly")}</span>
+            ) : (
+              tagFilter.tagIds.map((id) => {
+                const tag = tagMap.get(id);
+                if (!tag) return null;
+                return (
+                  <button
+                    key={id}
+                    type="button"
+                    className={styles.activeTagChip}
+                    onClick={() => updateTagFilter({ tagIds: tagFilter.tagIds.filter((x) => x !== id), untaggedOnly: false })}
+                  >
+                    <span className={styles.tagDot} style={{ background: tag.color }} aria-hidden="true" />
+                    <span>{tag.name}</span>
+                    <span aria-hidden="true">✕</span>
+                  </button>
+                );
+              })
+            )}
+            <button
+              type="button"
+              className={styles.activeTagClear}
+              onClick={() => updateTagFilter(EMPTY_TAG_FILTER)}
+            >
+              {t("tags.showAll")}
+            </button>
+          </div>
+        )}
+
         <div ref={listRef} id="clip-list" className={`${styles.list} ${tab === "image" ? styles.grid : ""}`} role="listbox" aria-multiselectable={selection.active} tabIndex={0} aria-label={t("flyout.title")} aria-activedescendant={current ? `clip-${current.id}` : undefined} aria-busy={loading}>
           <div className={staleRows.length ? styles.staleRows : styles.rows} aria-hidden={staleRows.length ? true : undefined} inert={staleRows.length > 0}>
               {(staleRows.length ? staleRows : items).map((clip, i) => (
                 <ClipCard
                   key={clip.id}
                   clip={clip}
+                  tags={clip.tagIds?.map((id) => tagMap.get(id)).filter((tag): tag is Tag => Boolean(tag))}
                   imageGallery={tab === "image"}
                   index={i}
                   selected={staleRows.length === 0 && i === selected}
@@ -949,6 +1221,11 @@ export default function Flyout() {
                   onSelect={selectCard}
                   onCopy={copy}
                   onPin={togglePin}
+                  onTag={(target, anchor) => {
+                    setMenu(null);
+                    setTagPopover({ x: anchor.x, y: anchor.y, clipIds: [target.id] });
+                  }}
+                  onTagClick={(tagId) => updateTagFilter({ tagIds: [tagId], untaggedOnly: false })}
                   onDelete={remove}
                   onContextMenu={openMenu}
                   onDragOut={dropOut}
@@ -960,14 +1237,16 @@ export default function Flyout() {
           {items.length === 0 && !loading && !error && (
             <div className={styles.empty}>
               {query ? t("common.noResults")
+                : tagFilterActive ? t("tags.emptyFiltered")
                 : pinnedOnly ? t("flyout.emptyPinned")
                 : tab !== "all" ? t("flyout.emptyKind")
                 : stats?.capturePaused ? t("flyout.emptyPaused")
                 : <>{t("flyout.empty")}{flyoutShortcut && <><br /><small>{t("flyout.emptyShortcut", { keys: flyoutShortcut })}</small></>}</>}
-              {(pinnedOnly || (tab !== "all" && !query)) && (
+              {(pinnedOnly || tagFilterActive || (tab !== "all" && !query)) && (
                 <div>
                   <button type="button" className={styles.emptyAction} onClick={() => {
                     setPinnedFilters(emptyPinnedFilters());
+                    updateTagFilter(EMPTY_TAG_FILTER);
                     setTab("all");
                   }}>{t("flyout.clearFilters")}</button>
                 </div>
@@ -988,18 +1267,50 @@ export default function Flyout() {
             {pendingDelete && <button type="button" onClick={(event) => { event.stopPropagation(); undoDelete(); }}>{t("common.undo")}</button>}
           </div>
         )}
+        {selection.active && !bulkPanelOpen && (
+          <SelectionBar className={styles.bulkFallbackBar} selection={selection} available={items.length} busy={bulkBusy}>
+            <button type="button" onClick={() => void saveSelection()}>{t("selection.downloadZip")}</button>
+            <button
+              type="button"
+              onClick={(e) => {
+                const ids = [...selection.ids];
+                if (!ids.length) return;
+                const rect = e.currentTarget.getBoundingClientRect();
+                setTagPopover({ x: rect.left, y: Math.max(8, rect.top - 220), clipIds: ids });
+              }}
+            >
+              {t("selection.tag")}
+            </button>
+            <button type="button" onClick={() => void pinSelection(true)}>{t("selection.pin")}</button>
+            <button type="button" onClick={() => void pinSelection(false)}>{t("selection.unpin")}</button>
+            <button type="button" onClick={removeSelection}>{t("selection.delete")}</button>
+          </SelectionBar>
+        )}
         {menu && <ContextMenu x={menu.x} y={menu.y} items={menu.items} onClose={closeMenu} />}
-        {preview?.blobHash && (
-          <div className={styles.preview} role="dialog" aria-modal="true" aria-label={t("menu.preview")} onMouseDown={() => setPreview(null)}>
-            <img src={blobUrl("preview", preview.blobHash)} alt="" />
-            <div className={styles.previewMeta}>
-              {preview.width}×{preview.height} · {t("flyout.previewClose")}
-            </div>
-            <button ref={previewRef} type="button" onClick={() => setPreview(null)}>{t("flyout.close")}</button>
-          </div>
+        {tagPopover && (
+          <ClipTagPopover
+            x={tagPopover.x}
+            y={tagPopover.y}
+            clips={items.filter((item) => tagPopover.clipIds.includes(item.id))}
+            tags={tags}
+            onToggleTag={toggleClipsTag}
+            onCreateAndAssign={createAndAssignTag}
+            onClose={() => setTagPopover(null)}
+          />
+        )}
+        {preview && (
+          <ClipDetailModal
+            clip={items.find((item) => item.id === preview.id) ?? preview}
+            tags={tags}
+            closeRef={previewRef}
+            onCopy={copy}
+            onToggleTag={(clipId, tagId, assigned) => toggleClipsTag([clipId], tagId, assigned)}
+            onCreateAndAssign={(clipId, name) => createAndAssignTag([clipId], name)}
+            onClose={() => setPreview(null)}
+          />
         )}
       </div>
-      {hoverImage && !menu && !preview && (
+      {hoverImage && !menu && !preview && !tagPopover && (
         <div
           className={styles.hoverPreview}
           data-image-hover-preview=""

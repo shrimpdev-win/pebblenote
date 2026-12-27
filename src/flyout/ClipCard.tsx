@@ -1,7 +1,7 @@
 import { memo, useEffect, useRef, useState } from "react";
 import { useT, type Key } from "../i18n";
 import { TrashIcon } from "../lib/TrashIcon";
-import { blobUrl, type Clip } from "../lib/api";
+import { blobUrl, type Clip, type Tag } from "../lib/api";
 import { appName, byteSize, fileName, relativeTime } from "../lib/format";
 import styles from "./Flyout.module.css";
 import { IconLabel, plainLabel } from "../lib/IconLabel";
@@ -18,6 +18,7 @@ const KIND_LABEL: Record<Clip["kind"], Key> = {
 
 interface Props {
   clip: Clip;
+  tags?: Tag[];
   imageGallery?: boolean;
   index: number;
   selected: boolean;
@@ -28,6 +29,8 @@ interface Props {
   /** Double-click: put the clip on the clipboard without pasting it anywhere. */
   onCopy: (clip: Clip) => void;
   onPin: (clip: Clip) => void;
+  onTag?: (clip: Clip, anchor: { x: number; y: number }) => void;
+  onTagClick?: (tagId: number) => void;
   onDelete: (clip: Clip) => void;
   onContextMenu: (clip: Clip, e: React.MouseEvent) => void;
   /** A drag that ended (anywhere); the backend checks whether the cursor left the flyout. */
@@ -96,6 +99,7 @@ function meta(clip: Clip, t: T): string {
 
 export const ClipCard = memo(function ClipCard({
   clip,
+  tags,
   imageGallery = false,
   index,
   selected,
@@ -105,6 +109,8 @@ export const ClipCard = memo(function ClipCard({
   onSelect,
   onCopy,
   onPin,
+  onTag,
+  onTagClick,
   onDelete,
   onContextMenu,
   onDragOut,
@@ -182,7 +188,46 @@ export const ClipCard = memo(function ClipCard({
         {clip.pinned && <span className={styles.pinMark} aria-hidden="true">📌</span>}
       </div>
       <Body clip={clip} t={t} imageGallery={imageGallery} />
+      {tags && tags.length > 0 && (
+        <div className={styles.cardTags} onMouseDown={(e) => e.stopPropagation()}>
+          {tags.slice(0, 3).map((tag) => (
+            <button
+              key={tag.id}
+              type="button"
+              tabIndex={-1}
+              className={styles.cardTagPill}
+              title={tag.name}
+              onClick={(e) => {
+                e.stopPropagation();
+                onTagClick?.(tag.id);
+              }}
+            >
+              <span className={styles.tagDot} style={{ background: tag.color }} aria-hidden="true" />
+              <span>{tag.name}</span>
+            </button>
+          ))}
+          {tags.length > 3 && <span className={styles.cardTagMore}>+{tags.length - 3}</span>}
+        </div>
+      )}
       <div className={styles.actions} onMouseDown={(e) => e.stopPropagation()}>
+        {onTag && (
+          <button
+            type="button"
+            disabled={busy}
+            tabIndex={-1}
+            aria-label={t("clip.tags")}
+            title={t("clip.tags")}
+            onClick={(e) => {
+              const rect = e.currentTarget.getBoundingClientRect();
+              onTag(clip, { x: rect.left, y: rect.bottom + 4 });
+            }}
+          >
+            <svg aria-hidden="true" focusable="false" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+              <path d="M12 2H2v10l9.29 9.29a1 1 0 0 0 1.41 0l6.59-6.59a1 1 0 0 0 0-1.41Z" />
+              <circle cx="7" cy="7" r="1.5" fill="currentColor" stroke="none" />
+            </svg>
+          </button>
+        )}
         <button type="button" disabled={busy} tabIndex={-1} aria-label={clip.pinned ? t("clip.unpin") : t("clip.pin")} title={clip.pinned ? t("clip.unpin") : t("clip.pin")} onClick={() => onPin(clip)}>
           {clip.pinned ? "📍" : "📌"}
         </button>

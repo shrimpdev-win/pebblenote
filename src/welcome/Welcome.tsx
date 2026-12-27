@@ -95,7 +95,13 @@ export default function Welcome() {
             const conflict = shortcutConflict(accelerator);
             return (
               <div key={action}>
-                <dt>{accelerator ? acceleratorLabels(accelerator).map((key) => <kbd key={key}>{key}</kbd>) : "…"}</dt>
+                <dt>
+                  {accelerator === undefined
+                    ? "…"
+                    : accelerator.trim()
+                      ? acceleratorLabels(accelerator).map((key, index) => <kbd key={`${key}-${index}`}>{key}</kbd>)
+                      : <span style={{ color: "var(--sub)", fontSize: "12px" }}>{t("settings.shortcutUnset")}</span>}
+                </dt>
                 <dd>
                   {t(label)}
                   {conflict && <small className={styles.conflict}>⚠ {t(conflict)}</small>}

@@ -63,9 +63,11 @@ export class SaveSession<T> {
           await this.checkpoint();
         } catch {
           // A recovery journal that cannot be written must not also block the authoritative
-          // save. The write is flagged so the backend sets the older record aside first
-          // (PRD-0.2 A-03); if that or the save fails, the draft stays dirty and retries.
-          checkpointFailed = true;
+          // save. Refresh to the newest snapshot so an edit typed while the failing checkpoint
+          // was in flight is not overwritten by an older revision.
+          revision = this.revision;
+          value = this.snapshot!;
+          checkpointFailed = this.checkpointRevision < revision;
           break;
         }
         // Input received while a checkpoint was pending must itself be ACKed

@@ -1,7 +1,7 @@
 import { listen } from "@tauri-apps/api/event";
 import { createContext, Fragment, useCallback, useContext, useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { LANGUAGES, t as translate, useT, type Key } from "../i18n";
-import { blobUrl, settingsApi, type AppInfo, type AppSettings, type AppSettingsPatch, type AutostartStatus, type BackupInfo, type BackupStatus, type CaptureHealth, type Mode, type NoteColor, type ShortcutAction, type Skin } from "../lib/api";
+import { api, blobUrl, settingsApi, type AppInfo, type AppRule, type AppSettings, type AppSettingsPatch, type AutostartStatus, type BackupInfo, type BackupStatus, type CaptureHealth, type Mode, type NoteColor, type ShortcutAction, type Skin, type Tag } from "../lib/api";
 import { byteSize } from "../lib/format";
 import { ColorPicker } from "../lib/ColorPicker";
 import { contrastText, cssColorHex, normalizeHex, noteColorHex, notePaper } from "../lib/colors";
@@ -10,10 +10,14 @@ import { BackgroundClarity } from "../note/BackgroundClarity";
 import { ShortcutRecorder } from "./ShortcutRecorder";
 import { acceleratorLabels } from "../lib/shortcutLabels";
 import { StorageUsage } from "./StorageUsage";
+import { ExcludedAppsBlock } from "./ExcludedAppsBlock";
 import styles from "./Settings.module.css";
 import { errorText } from "../lib/errors";
+import { findExcludedApp, validateSourceExe } from "../lib/exclusions";
 import { IconLabel } from "../lib/IconLabel";
 import { shortcutConflict } from "../lib/shortcutConflicts";
+import { currentVersion, UPDATE_ENDPOINT, UPDATE_PAGE_URL, type UpdateResult } from "../lib/update";
+import { checkAndCache, clearSkipped, setAutoCheck, useUpdatePreferences } from "../lib/updateNotice";
 import appIcon from "../assets/app-icon.png";
 
 const NOTE_COLORS: { id: NoteColor; name: Key }[] = [
@@ -69,6 +73,7 @@ const CAPTURE_REASONS: Record<string, Key> = {
   no_supported_format: "settings.reason.no_supported_format",
   history_cleared: "settings.reason.history_cleared",
   source_unavailable: "settings.reason.source_unavailable",
+  privacy_policy_unavailable: "settings.reason.privacy_policy_unavailable",
 };
 const captureReason = (code: string) => (CAPTURE_REASONS[code] ? translate(CAPTURE_REASONS[code]) : code);
 
@@ -98,7 +103,7 @@ type RowId =
   | "tabDisplay" | "clipboardColors" | "captureHealth" | "clearClips"
   | "shortcutFlyout" | "shortcutNewNote" | "shortcutToggleNotes"
   | "backup" | "restore" | "export" | "dataDir" | "storage" | "support"
-  | "helpGlobal" | "helpFlyout" | "helpNotes" | "licenses";
+  | "helpGlobal" | "helpFlyout" | "helpNotes" | "update" | "updateAuto" | "licenses";
 
 /** Where every setting lives. Rarely needed rows fold away; irreversible ones stand apart. */
 const LAYOUT: Record<Section, { groups: { caption?: Key; rows: RowId[] }[]; advanced?: RowId[]; danger?: RowId[] }> = {
@@ -125,7 +130,7 @@ const LAYOUT: Record<Section, { groups: { caption?: Key; rows: RowId[] }[]; adva
     groups: [{ rows: ["backup", "restore"] }, { rows: ["export", "dataDir"] }],
     advanced: ["storage", "support"],
   },
-  help: { groups: [{ rows: ["helpGlobal"] }, { rows: ["helpFlyout"] }, { rows: ["helpNotes"] }, { rows: ["licenses"] }] },
+  help: { groups: [{ rows: ["helpGlobal"] }, { rows: ["helpFlyout"] }, { rows: ["helpNotes"] }, { rows: ["update", "updateAuto", "licenses"] }] },
 };
 
 /** Opening section requested by another window (e.g. the flyout's settings button). */
@@ -169,9 +174,33 @@ const SKINS: { id: Skin; label: Key; bg: string; fg: string }[] = [
 const RETENTION_DAYS = [1, 3, 7, 30, 90, 0];
 const MAX_ITEMS_OPTIONS = [100, 500, 1000, 5000, 0];
 const FONT_SIZES = [11, 12, 13, 14, 15, 16, 18, 20];
+const TAG_COLORS = ["#2563eb", "#059669", "#d97706", "#7c3aed", "#e11d48", "#475569"] as const;
 /** How long the "saved" line replaces the standing hint after a successful save. */
 const SAVED_MS = 1500;
 const RowLabel = createContext<string | undefined>(undefined);
+
+function sameExeName(a: string, b: string): boolean {
+  const ka = a.trim().toLowerCase();
+  const kb = b.trim().toLowerCase();
+  return ka.length > 0 && ka === kb;
+}
+
+/** Derives effective per-app rules from `appRules` while keeping legacy `excludedApps` reconciled. */
+function deriveAppRules(settings: Pick<AppSettings, "excludedApps" | "appRules">): AppRule[] {
+  const rules: AppRule[] = Array.isArray(settings.appRules)
+    ? settings.appRules.map((rule) => ({
+        exe: rule.exe,
+        exclude: Boolean(rule.exclude),
+        autoTagIds: Array.isArray(rule.autoTagIds) ? [...rule.autoTagIds] : [],
+      }))
+    : settings.excludedApps.map((exe) => ({ exe, exclude: true, autoTagIds: [] }));
+  for (const exe of settings.excludedApps) {
+    const existing = rules.find((rule) => rule.exe === exe || sameExeName(rule.exe, exe));
+    if (existing) existing.exclude = true;
+    else rules.push({ exe, exclude: true, autoTagIds: [] });
+  }
+  return rules;
+}
 
 function mergeStartup<T extends AutostartStatus>(current: AutostartStatus | null, incoming: T): T {
   if ((current?.autostartRevision ?? 0) <= (incoming.autostartRevision ?? 0)) return incoming;
@@ -265,10 +294,10 @@ export default function Settings() {
   useEffect(() => { main.current?.scrollTo({ top: 0 }); }, [section, needle]);
   const goTo = useCallback((next: Section) => { setQuery(""); setSection(next); }, []);
   const [settings, setSettings] = useState<AppSettings | null>(null);
+  const [tags, setTags] = useState<Tag[]>([]);
   const [info, setInfo] = useState<AppInfo | null>(null);
   const [shortcuts, setShortcuts] = useState<Record<ShortcutAction, string> | null>(null);
   const [activeShortcut, setActiveShortcut] = useState<string | null>(null);
-  const [newApp, setNewApp] = useState("");
   const [notice, setNotice] = useState<string | null>(null);
   const [confirmClear, setConfirmClear] = useState<null | "unpinned" | "all">(null);
   const [backups, setBackups] = useState<BackupInfo[]>([]);
@@ -278,6 +307,15 @@ export default function Settings() {
   const [backupStatus, setBackupStatus] = useState<BackupStatus | null>(null);
   const [backupError, setBackupError] = useState<string | null>(null);
   const [backingUp, setBackingUp] = useState(false);
+  const { auto, skipped } = useUpdatePreferences();
+  const [updateSaveFailed, setUpdateSaveFailed] = useState(false);
+  const [updateState, setUpdateState] = useState<"idle" | "checking" | UpdateResult>("idle");
+  const [updateOpenError, setUpdateOpenError] = useState<string | null>(null);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
   const noticeTimer = useRef<number | undefined>(undefined);
   const [saved, setSaved] = useState(false);
   const savedTimer = useRef<number | undefined>(undefined);
@@ -340,12 +378,19 @@ export default function Settings() {
     settingsApi.appInfo().then(setInfo).catch(failed);
     void refreshHealth();
     void refreshBackups();
+    const loadTags = () => {
+      void api.tagsList().then((list) => {
+        if (!disposed && Array.isArray(list)) setTags(list);
+      }).catch(() => {});
+    };
+    loadTags();
     settingsApi.shortcuts().then((list) => setShortcuts(Object.fromEntries(list.map((s) => [s.action, s.accelerator])) as Record<ShortcutAction, string>)).catch(failed);
     const subs = [
       listen<AppSettings>("settings://changed", (e) => {
         settingsGeneration.current++;
         if (!disposed) setSettings((current) => mergeStartup(current, e.payload));
       }),
+      listen("tags://changed", () => { if (!disposed) loadTags(); }),
       listen<{ paused: boolean }>("capture://paused", (e) => setInfo((i) => (i ? { ...i, capturePaused: e.payload.paused } : i))),
       listen<CaptureHealth>("capture://health", (e) => { setHealth(e.payload); setHealthError(null); }),
       // The tray asks an open settings window to show a tab (e.g. Help, PRD-0.2 C-04).
@@ -427,7 +472,102 @@ export default function Settings() {
     // A settings event may already contain a newer committed snapshot.
     if (result && generation === settingsGeneration.current) setSettings((current) => mergeStartup(current, result));
   });
+  const onUpdatePreferenceSaved = (ok: boolean) => {
+    setUpdateSaveFailed(!ok);
+    if (ok) markSaved();
+  };
   const update = (patch: AppSettingsPatch) => changeSettings(() => settingsApi.update(patch));
+  const applyAppRules = (updatedRules: AppRule[], generation: number) => {
+    if (generation === settingsGeneration.current) {
+      const excluded = updatedRules.filter((rule) => rule.exclude).map((rule) => rule.exe);
+      setSettings((current) => current ? { ...current, appRules: updatedRules, excludedApps: excluded } : current);
+    }
+  };
+  const applyExcludedApps = (updated: string[], generation: number) => {
+    if (generation === settingsGeneration.current) {
+      setSettings((current) => {
+        if (!current) return current;
+        const nextRules: AppRule[] = [];
+        for (const rule of deriveAppRules(current)) {
+          const stillExcluded = updated.some((exe) => exe === rule.exe || sameExeName(exe, rule.exe));
+          if (stillExcluded) nextRules.push({ ...rule, exclude: true });
+          else if (rule.autoTagIds.length > 0) nextRules.push({ ...rule, exclude: false });
+        }
+        for (const exe of updated) {
+          if (!nextRules.some((rule) => rule.exe === exe || sameExeName(rule.exe, exe))) {
+            nextRules.push({ exe, exclude: true, autoTagIds: [] });
+          }
+        }
+        return { ...current, excludedApps: updated, appRules: nextRules };
+      });
+    }
+  };
+  const commitExcludedApp = async (exe: string) => {
+    const existing = findExcludedApp(startupSnapshot.current?.excludedApps ?? [], exe);
+    const generation = settingsGeneration.current;
+    const updated = await settingsApi.setAppExclusion(exe, true);
+    applyExcludedApps(updated, generation);
+    if (existing) {
+      flash(t("settings.excludedAppsAlready", { app: existing }));
+    } else {
+      window.clearTimeout(noticeTimer.current);
+      setNotice(null);
+      markSaved();
+    }
+  };
+  const addExcludedApp = (rawExe: string) => {
+    const exe = validateSourceExe(rawExe);
+    if (!exe) {
+      flash(t("settings.excludedAppsInvalid"));
+      return Promise.resolve(false);
+    }
+    return perform(() => commitExcludedApp(exe));
+  };
+  const upsertAppRule = (exe: string, exclude: boolean, autoTagIds: number[]) => perform(async () => {
+    const generation = settingsGeneration.current;
+    const updatedRules = await settingsApi.upsertAppRule(exe, exclude, autoTagIds);
+    applyAppRules(updatedRules, generation);
+    window.clearTimeout(noticeTimer.current);
+    setNotice(null);
+    markSaved();
+  });
+  const removeAppRule = (rule: AppRule) => perform(async () => {
+    const generation = settingsGeneration.current;
+    if (rule.autoTagIds.length === 0 && rule.exclude) {
+      const updated = await settingsApi.setAppExclusion(rule.exe, false);
+      applyExcludedApps(updated, generation);
+    } else {
+      const updatedRules = await settingsApi.removeAppRule(rule.exe);
+      applyAppRules(updatedRules, generation);
+    }
+    window.clearTimeout(noticeTimer.current);
+    setNotice(null);
+    markSaved();
+  });
+  const createAppRuleTag = async (name: string): Promise<Tag | null> => {
+    try {
+      const color = TAG_COLORS[tags.length % TAG_COLORS.length];
+      const created = await api.tagCreate(name, color);
+      if (mountedRef.current) {
+        setTags((current) => current.some((tag) => tag.id === created.id) ? current : [...current, created]);
+      }
+      return created;
+    } catch (e) {
+      window.clearTimeout(noticeTimer.current);
+      setNotice(errorText(e));
+      return null;
+    }
+  };
+  const browseExcludedApp = () => perform(async () => {
+    const picked = await settingsApi.pickExcludedApp();
+    if (picked === null) return;
+    const exe = validateSourceExe(picked);
+    if (!exe) {
+      flash(t("settings.excludedAppsInvalid"));
+      return;
+    }
+    await commitExcludedApp(exe);
+  });
 
   const flash = (msg: string) => {
     window.clearTimeout(noticeTimer.current);
@@ -522,16 +662,19 @@ export default function Settings() {
     });
   };
 
+  const appRules = deriveAppRules(settings);
   const workerStopped = Boolean(health && !info.capturePaused && !health.workerRunning);
   const captureState = info.capturePaused ? "paused" : workerStopped ? "stopped" : "on";
+  const formatShortcutHelp = (accelerator: string) =>
+    accelerator.trim() ? acceleratorLabels(accelerator).join("+") : "";
   const helpGroups: { id: RowId; title: string; rows: string[][]; note?: string }[] = [
     {
       id: "helpGlobal",
       title: t("help.global"),
       rows: [
-        [acceleratorLabels(shortcuts.flyout).join("+"), t("help.f.open")],
-        [acceleratorLabels(shortcuts.newNote).join("+"), t("settings.shortcut.newNote")],
-        [acceleratorLabels(shortcuts.toggleNotes).join("+"), t("settings.shortcut.toggleNotes")],
+        [formatShortcutHelp(shortcuts.flyout), t("help.f.open")],
+        [formatShortcutHelp(shortcuts.newNote), t("settings.shortcut.newNote")],
+        [formatShortcutHelp(shortcuts.toggleNotes), t("settings.shortcut.toggleNotes")],
       ],
     },
     {
@@ -571,13 +714,19 @@ export default function Settings() {
     },
   ];
   const helpRow = (group: (typeof helpGroups)[number]): RowSpec => ({
-    words: [group.title, group.note, ...group.rows.flat()],
+    words: [group.title, group.note, ...group.rows.flat().map((value) => value || t("settings.shortcutUnset"))],
     render: (tag) => (
       <Block label={group.title} tag={tag}>
         <dl className={styles.helpList}>
           {group.rows.map(([keys, desc]) => (
             <div key={keys + desc} className={styles.helpRow}>
-              <dt>{/^[A-Za-z↑]/.test(keys) && keys !== "Markdown" ? <Keys keys={keys} /> : <em>{keys}</em>}</dt>
+              <dt>
+                {!keys
+                  ? <em>{t("settings.shortcutUnset")}</em>
+                  : /^[A-Za-z↑]/.test(keys) && keys !== "Markdown"
+                    ? <Keys keys={keys} />
+                    : <em>{keys}</em>}
+              </dt>
               <dd>{desc}</dd>
             </div>
           ))}
@@ -587,7 +736,10 @@ export default function Settings() {
     ),
   });
   const shortcutRow = (action: ShortcutAction): RowSpec => ({
-    words: [t(SHORTCUT_LABELS[action]), acceleratorLabels(shortcuts[action]).join("+")],
+    words: [
+      t(SHORTCUT_LABELS[action]),
+      shortcuts[action].trim() ? acceleratorLabels(shortcuts[action]).join("+") : t("settings.shortcutUnset"),
+    ],
     render: () => (
       <ShortcutRecorder
         action={action}
@@ -986,36 +1138,33 @@ export default function Settings() {
       ),
     },
     excludedApps: {
-      words: [t("settings.excludedApps"), t("settings.excludedAppsHint"), t("settings.kw.excludedApps"), ...settings.excludedApps],
+      words: [
+        t("settings.appRules"),
+        t("settings.appRulesHint"),
+        t("settings.excludedApps"),
+        t("settings.excludedAppsHint"),
+        t("settings.kw.excludedApps"),
+        t("settings.appRulesExclude"),
+        t("settings.appRulesAutoTags"),
+        t("settings.appRulesAddTag"),
+        t("settings.excludedAppsPickRunning"),
+        t("settings.excludedAppsPickRecent"),
+        t("settings.excludedAppsBrowse"),
+        ...appRules.map((rule) => rule.exe),
+      ],
       render: (tag) => (
-        <Block label={t("settings.excludedApps")} hint={t("settings.excludedAppsHint")} tag={tag}>
-          {settings.excludedApps.length > 0 && (
-            <ul className={styles.apps}>
-              {settings.excludedApps.map((app) => (
-                <li key={app}>
-                  {app}
-                  <button type="button" style={{ color: "var(--danger-text)" }} aria-label={`${app}: ${t("common.remove")}`} title={t("common.remove")} onClick={() => update({ excludedApps: settings.excludedApps.filter((a) => a !== app) })}>✕</button>
-                </li>
-              ))}
-            </ul>
-          )}
-          <form
-            className={styles.addApp}
-            onSubmit={async (e) => {
-              e.preventDefault();
-              const name = newApp.trim();
-              if (!name) return;
-              const exe = /\.exe$/i.test(name) ? name : `${name}.exe`;
-              if (!settings.excludedApps.some((a) => a.toLowerCase() === exe.toLowerCase())) {
-                const saved = await update({ excludedApps: [...settings.excludedApps, exe] });
-                if (!saved) return;
-              }
-              setNewApp("");
-            }}
-          >
-            <input aria-label={t("settings.excludedApps")} value={newApp} placeholder={t("settings.excludedAppsPlaceholder")} onChange={(e) => setNewApp(e.target.value)} />
-            <button type="submit">{t("common.add")}</button>
-          </form>
+        <Block label={t("settings.appRules")} hint={t("settings.appRulesHint")} tag={tag}>
+          <ExcludedAppsBlock
+            rules={appRules}
+            tags={tags}
+            settingsBusy={settingsBusy}
+            onAdd={addExcludedApp}
+            onUpsertRule={upsertAppRule}
+            onRemove={removeAppRule}
+            onCreateTag={createAppRuleTag}
+            onBrowse={browseExcludedApp}
+            onInvalidInput={() => flash(t("settings.excludedAppsInvalid"))}
+          />
         </Block>
       ),
     },
@@ -1258,6 +1407,92 @@ export default function Settings() {
     helpGlobal: helpRow(helpGroups[0]),
     helpFlyout: helpRow(helpGroups[1]),
     helpNotes: helpRow(helpGroups[2]),
+    update: {
+      words: [
+        t("settings.update"),
+        t("settings.updateHint"),
+        t("settings.updateCheck"),
+        t("settings.kw.update"),
+        currentVersion,
+        UPDATE_ENDPOINT,
+        UPDATE_PAGE_URL,
+      ],
+      render: (tag) => {
+        const checking = updateState === "checking";
+        const result = typeof updateState === "object" ? updateState : null;
+        return (
+          <Block label={t("settings.update")} hint={t("settings.updateHint")} tag={tag}>
+            <div className={styles.updateBody}>
+              <div className={styles.updateMeta}>{t("settings.updateCurrentVersion", { version: currentVersion })}</div>
+              <div className={styles.rowControl}>
+                <button
+                  type="button"
+                  disabled={checking}
+                  onClick={async () => {
+                    if (checking) return;
+                    setUpdateOpenError(null);
+                    setUpdateState("checking");
+                    const next = await checkAndCache();
+                    if (mountedRef.current) setUpdateState(next);
+                  }}
+                >
+                  {checking ? t("settings.updateChecking") : t("settings.updateCheck")}
+                </button>
+                {result?.state === "available" && (
+                  <button
+                    type="button"
+                    className={styles.updatePrimary}
+                    onClick={async () => {
+                      setUpdateOpenError(null);
+                      try {
+                        await settingsApi.openUpdatePage();
+                      } catch (e) {
+                        if (mountedRef.current) setUpdateOpenError(errorText(e));
+                      }
+                    }}
+                  >
+                    {t("settings.updateOpenPage")}
+                  </button>
+                )}
+              </div>
+              {checking && <p className={styles.updateStatus} role="status">{t("settings.updateChecking")}</p>}
+              {result?.state === "current" && (
+                <p className={styles.updateStatus} role="status">{t("settings.updateUpToDate", { version: currentVersion })}</p>
+              )}
+              {result?.state === "available" && (
+                <p className={styles.updateStatus} role="status">{t("settings.updateAvailable", { version: result.version })}</p>
+              )}
+              {result?.state === "failed" && (
+                <p className={styles.error} role="alert">{t("settings.updateFailed")}</p>
+              )}
+              {updateOpenError && <p className={styles.error} role="alert">{updateOpenError}</p>}
+            </div>
+          </Block>
+        );
+      },
+    },
+    updateAuto: {
+      words: [
+        t("settings.updateAuto"),
+        t("settings.updateAutoHint"),
+        skipped ? t("settings.updateRestore", { version: skipped }) : undefined,
+      ],
+      render: (tag) => (
+        <Row
+          label={t("settings.updateAuto")}
+          hint={t("settings.updateAutoHint")}
+          tag={tag}
+          below={updateSaveFailed && <p className={styles.error} role="alert">{t("update.saveFailed")}</p>}
+        >
+          <Toggle checked={auto} onChange={(enabled) => onUpdatePreferenceSaved(setAutoCheck(enabled))} />
+          {skipped && (
+            <button type="button" onClick={() => onUpdatePreferenceSaved(clearSkipped())}>
+              {t("settings.updateRestore", { version: skipped })}
+            </button>
+          )}
+        </Row>
+      ),
+    },
     licenses: {
       words: [t("settings.licenses"), t("settings.licensesHint", { version: info.version }), t("settings.licensesOpen")],
       render: (tag) => (

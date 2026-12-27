@@ -24,6 +24,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0014_note_background_lock.sql"),
     include_str!("migrations/0015_note_items.sql"),
     include_str!("migrations/0016_note_edit_lock.sql"),
+    include_str!("migrations/0017_clip_tags.sql"),
 ];
 
 /// Build an actual historical schema for upgrade and backup regression fixtures.

@@ -101,9 +101,13 @@ pub fn create(app: &AppHandle) -> tauri::Result<()> {
             api.prevent_close();
             hide_window(&handle);
         }
-        WindowEvent::Moved(pos) => on_moved(&app_handle, &handle, (pos.x, pos.y)),
+        WindowEvent::Moved(pos) => {
+            on_moved(&app_handle, &handle, (pos.x, pos.y));
+            crate::tag_panel::reposition_if_open(&app_handle);
+        }
         WindowEvent::Resized(size) if size.width != 0 && size.height != 0 => {
             schedule_geometry_save(&app_handle, &handle);
+            crate::tag_panel::reposition_if_open(&app_handle);
         }
         // Tao applies the DPI-suggested physical size after this event. Read size and
         // scale together only after it settles, not inside this callback.
@@ -244,6 +248,7 @@ fn window(app: &AppHandle) -> Option<WebviewWindow> {
 }
 
 fn hide_window(window: &WebviewWindow) {
+    crate::tag_panel::close_if_open(window.app_handle());
     if window.is_visible().unwrap_or(false)
         && window.hide().is_ok() {
             let _ = window.emit("flyout://hidden", ());
@@ -424,6 +429,9 @@ pub fn show(app: &AppHandle) {
     crate::webview_memory::controller_visibility(&w, true);
     let _show_result = w.show();
     let _focus_result = w.set_focus();
+    if !already_visible {
+        crate::tag_panel::reset_filter(app);
+    }
     let _ = w.emit("flyout://shown", serde_json::json!({ "reset": !already_visible }));
     #[cfg(feature = "native-validation")]
     crate::validation::record("flyout_visible", serde_json::json!({
@@ -452,6 +460,7 @@ pub fn flyout_set_pinned(app: AppHandle, state: tauri::State<'_, AppState>, pinn
     let window = window(&app).ok_or_else(|| crate::error::AppError::Other("Clipboard window unavailable".into()))?;
     persist_pinned(&*state.pool.get()?, &PINNED, pinned, |value| {
         window.set_always_on_top(value)?;
+        crate::tag_panel::sync_pinned(&app, value);
         Ok(())
     })?;
     Ok(pinned)

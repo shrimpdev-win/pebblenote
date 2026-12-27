@@ -227,7 +227,8 @@
 
 .recorder { width: 210px; max-width: 100%; min-width: 0; display: flex; flex-wrap: wrap; gap: 4px; justify-content: center; }
 .recording { border-color: var(--accent) !important; color: var(--accent) !important; }
-.link { border: 0 !important; background: transparent !important; color: var(--accent) !important; }
+.shortcutUnset { color: var(--sub); font-size: 12px; }
+.link { border: 0 !important; background: transparent !important; color: var(--accent) !important; padding: 5px 8px !important; }
 .error { width: 100%; color: var(--danger-text); background: var(--panel-solid); font-size: 12px; }
 /* A stopped capture worker is announced above the rows of its section. */
 .banner { margin: 0 0 16px; padding: 10px 14px; border: 1px solid color-mix(in srgb, var(--danger-text) 45%, var(--line)); border-radius: var(--radius-card); line-height: 1.5; }
@@ -242,21 +243,457 @@ kbd {
   background: var(--input-bg);
 }
 
-.apps { list-style: none; display: flex; flex-wrap: wrap; gap: 8px; }
-.apps li {
+.appRules {
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  min-width: 0;
   max-width: 100%;
+}
+.appRuleItem {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  max-width: 100%;
+  padding: 8px 10px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-btn);
+  background: var(--input-bg);
+}
+.appRuleExcluded { border-color: var(--line); }
+.appRuleHead {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 10px;
+  min-width: 0;
+  max-width: 100%;
+}
+.appLabel {
+  flex: 1 1 120px;
+  min-width: 0;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
   overflow-wrap: anywhere;
+}
+.appRuleActions {
+  flex: 0 1 auto;
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  max-width: 100%;
+}
+.appRuleSwitchWrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.appRuleSwitchLabel {
+  font-size: 11.5px;
+  color: var(--sub);
+  white-space: nowrap;
+}
+.toggleCompact {
+  width: 32px;
+  height: 18px;
+  border-radius: 9px !important;
+}
+.toggleCompact span {
+  top: 2px;
+  left: 2px;
+  width: 12px;
+  height: 12px;
+}
+.toggleCompact.toggleOn span { left: 16px; }
+.main button.appRuleRemove {
+  flex: none;
+  border: 0;
+  background: transparent;
+  padding: 2px 6px;
+  font-size: 11px;
+  line-height: 1.2;
+  color: var(--danger-text);
+}
+.main button.appRuleRemove:hover:not(:disabled) { background: var(--hover); }
+.appRuleTags {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  max-width: 100%;
+}
+.appTagChip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 100%;
+  min-width: 0;
+  padding: 2px 4px 2px 7px;
+  border: 1px solid var(--line-strong);
+  border-radius: 999px;
+  background: var(--panel-solid);
+  color: var(--text);
+  font-size: 11.5px;
+  line-height: 1.3;
+}
+.appTagChipMuted { color: var(--sub); border-style: dashed; }
+.appTagDot {
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+}
+.appTagName {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.main button.appTagChipRemove {
+  flex: none;
+  border: 0;
+  background: transparent;
+  color: var(--sub);
+  padding: 0 4px;
+  font-size: 12px;
+  line-height: 1;
+  border-radius: 999px;
+}
+.main button.appTagChipRemove:hover:not(:disabled) {
+  background: var(--hover);
+  color: var(--danger-text);
+}
+.appRuleNote {
+  font-size: 11.5px;
+  color: var(--sub);
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+.main button.appTagAddBtn {
+  flex: none;
+  padding: 2px 8px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--accent);
+  border-color: var(--line-strong);
+  background: var(--panel-solid);
+}
+.main button.appTagAddBtnOn {
+  background: linear-gradient(var(--accent-soft), var(--accent-soft)), var(--panel-solid);
+  border-color: var(--accent);
+  color: var(--accent);
+}
+.appTagPopover {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 2px;
+  padding: 8px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-btn);
+  background: var(--panel-solid);
+  min-width: 0;
+  max-width: 100%;
+}
+.appTagPopoverHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--sub);
+}
+.main button.appTagPopoverClose {
+  flex: none;
+  border: 0;
+  background: transparent;
+  color: var(--sub);
+  padding: 1px 5px;
+  font-size: 11px;
+  line-height: 1.2;
+}
+.main button.appTagPopoverClose:hover:not(:disabled) {
+  background: var(--hover);
+  color: var(--text);
+}
+.appTagPopoverList {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  max-height: 160px;
+  overflow-y: auto;
+  overflow-x: hidden;
+  min-width: 0;
+}
+.appTagPopoverEmpty {
+  margin: 0;
+  padding: 4px 2px;
+  font-size: 11.5px;
+  color: var(--sub);
+  line-height: 1.4;
+}
+.main button.appTagOption {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  padding: 5px 7px;
+  text-align: left;
+  border: 1px solid transparent;
+  border-radius: var(--radius-btn);
+  background: transparent;
+  font-size: 12px;
+  color: var(--text);
+}
+.main button.appTagOption:hover:not(:disabled) {
+  background: var(--hover);
+  border-color: var(--line);
+}
+.main button.appTagOptionOn {
+  background: linear-gradient(var(--accent-soft), var(--accent-soft)), var(--panel-solid);
+  border-color: var(--line-strong);
+}
+.appTagCheck {
+  flex: none;
+  width: 14px;
+  height: 14px;
+  border-radius: 3px;
+  border: 1.5px solid var(--line-strong);
+  background: var(--input-bg);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1;
+}
+.appTagCheckOn {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--on-accent);
+}
+.appTagOptionName {
+  flex: 1 1 0;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.appTagQuickAdd {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+  max-width: 100%;
+}
+.appTagQuickAdd input {
+  flex: 1 1 110px;
+  min-width: 0;
+  max-width: 100%;
+  padding: 4px 8px;
+  font-size: 12px;
+}
+.appTagQuickAdd button {
+  flex: none;
+  padding: 4px 10px;
+  font-size: 12px;
+}
+.addApp { display: flex; flex-wrap: wrap; gap: 8px; min-width: 0; }
+.addApp input { flex: 1 1 140px; min-width: 0; max-width: 100%; }
+
+/* Inline excluded-app candidate picker (running / recent apps). */
+.main button.pickerTriggerOn {
+  background: linear-gradient(var(--accent-soft), var(--accent-soft)), var(--panel-solid);
+  border-color: var(--accent);
+  color: var(--accent);
+  font-weight: 600;
+}
+.pickerPanel {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+  max-width: 100%;
+  padding: 10px 12px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-card);
+  background: var(--panel-solid);
+}
+.pickerHead {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 8px;
+  min-width: 0;
+}
+.pickerTitle {
+  margin: 0;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text);
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.pickerActions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.pickerActions button {
+  padding: 3px 9px;
+  font-size: 12px;
+}
+.pickerSearch {
   display: flex;
   align-items: center;
   gap: 6px;
-  padding: 4px 4px 4px 12px;
-  border-radius: 999px;
-  background: var(--accent-soft);
-  font-size: 12px;
+  min-width: 0;
+  min-height: 30px;
+  padding: 0 4px 0 9px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-btn);
+  background: var(--input-bg);
+  color: var(--sub);
 }
-.apps li button { border: 0 !important; background: transparent !important; padding: 0 6px !important; font-size: 11px !important; }
-.addApp { display: flex; flex-wrap: wrap; gap: 8px; }
-.addApp input { flex: 1 1 140px; min-width: 0; max-width: 100%; }
+.pickerSearch:focus-within {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+.pickerSearch input {
+  flex: 1 1 0;
+  width: 0;
+  min-width: 0;
+  height: 28px;
+  padding: 0 !important;
+  border: 0 !important;
+  background: transparent !important;
+  font-size: 12px !important;
+}
+.pickerSearch input::-webkit-search-cancel-button { display: none; }
+.root .pickerSearch input:focus-visible { outline: none; }
+.pickerSearch .searchClear {
+  border: 0 !important;
+  background: transparent !important;
+  padding: 0 !important;
+  font-size: 11px !important;
+}
+.candidateList {
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 0;
+  padding: 1px;
+  max-height: 220px;
+  overflow-y: auto;
+  overflow-x: hidden;
+  min-width: 0;
+}
+.candidateList li { min-width: 0; }
+.main button.candidateBtn {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  min-width: 0;
+  padding: 7px 10px;
+  text-align: left;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-btn);
+  background: var(--input-bg);
+}
+.main button.candidateBtn:hover:not(:disabled) {
+  border-color: var(--line-strong);
+  background: linear-gradient(var(--hover), var(--hover)), var(--input-bg);
+}
+.fields:not(:disabled) button.candidateBtn:disabled {
+  opacity: 0.78;
+  cursor: default;
+}
+.candidateInfo {
+  flex: 1 1 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+.candidateName {
+  display: block;
+  min-width: 0;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.candidateExe {
+  display: block;
+  min-width: 0;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--sub);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.candidateAction {
+  flex: none;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--accent);
+  white-space: nowrap;
+}
+.candidateBadge {
+  flex: none;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+  background: linear-gradient(var(--accent-soft), var(--accent-soft)), var(--panel-solid);
+  color: var(--accent);
+}
+.pickerStatus {
+  margin: 0;
+  padding: 6px 2px;
+  font-size: 12px;
+  color: var(--sub);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.pickerError {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border: 1px solid color-mix(in srgb, var(--danger-text) 45%, var(--line));
+  border-radius: var(--radius-btn);
+  background: var(--panel-solid);
+  color: var(--danger-text);
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.pickerError span { flex: 1 1 140px; min-width: 0; }
 
 .confirm { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; font-size: 12px; }
 .danger { background: #d93025 !important; border-color: #d93025 !important; color: #fff !important; }
@@ -291,6 +728,12 @@ kbd {
 }
 .backups small { color: var(--sub); }
 .muted { color: var(--sub); }
+
+.updateBody { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.updateMeta { font-size: 12px; color: var(--sub); overflow-wrap: anywhere; }
+.updateStatus { margin: 0; font-size: 12px; color: var(--text); line-height: 1.5; overflow-wrap: anywhere; }
+.updatePrimary { background: var(--accent) !important; border-color: var(--accent) !important; color: var(--on-accent) !important; }
+.updatePrimary:hover:not(:disabled) { filter: brightness(0.95); }
 
 /* Theme picker */
 .skins { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(180px, 100%), 1fr)); gap: 10px; }
@@ -482,6 +925,10 @@ kbd {
   .main { padding: 12px; }
   .main h2 { margin-bottom: 12px; }
   .row, .block, .stack { padding: 12px; }
+  .appRuleItem { padding: 7px 8px; }
+  .appTagPopover { padding: 7px; }
+  .pickerPanel { padding: 8px 10px; }
+  .candidateList { max-height: 180px; }
 }
 /* The smallest window at the largest text size: section names alone, on one line each. */
 @container (max-width: 380px) {

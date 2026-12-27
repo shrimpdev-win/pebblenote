@@ -327,7 +327,21 @@ mod tests {
                 "bgPos": row.get::<_, u8>(20)?, "bgTransparent": false, "images": [hashes[0].clone()],
                 "bgChoices": [hashes[1].clone()], "bgOpacity": 100, "desk": false, "bgLocked": false, "editLocked": false
             }))).unwrap();
-        let before_clip = serde_json::to_value(clips::get(&source, 91).unwrap().unwrap()).unwrap();
+        // Read the v3 clip fixture directly rather than via clips::get (which now queries
+        // the v17 clip_tags table). The migrated clip starts with an empty tag list.
+        let before_clip = source.query_row("SELECT id,kind,substr(text,1,400),blob_hash,width,height,is_capture,
+            origin_url,source_exe,source_title,pinned,copy_count,use_count,byte_size,created_at,last_used_at,
+            html IS NOT NULL FROM clips WHERE id=91", [], |row| Ok(serde_json::json!({
+                "id": row.get::<_, i64>(0)?, "kind": row.get::<_, String>(1)?,
+                "preview": row.get::<_, Option<String>>(2)?, "blobHash": row.get::<_, Option<String>>(3)?,
+                "width": row.get::<_, Option<u32>>(4)?, "height": row.get::<_, Option<u32>>(5)?,
+                "isCapture": row.get::<_, bool>(6)?, "originUrl": row.get::<_, Option<String>>(7)?,
+                "sourceExe": row.get::<_, Option<String>>(8)?, "sourceTitle": row.get::<_, Option<String>>(9)?,
+                "pinned": row.get::<_, bool>(10)?, "copyCount": row.get::<_, i64>(11)?,
+                "useCount": row.get::<_, i64>(12)?, "byteSize": row.get::<_, i64>(13)?,
+                "createdAt": row.get::<_, i64>(14)?, "lastUsedAt": row.get::<_, i64>(15)?,
+                "hasHtml": row.get::<_, bool>(16)?, "tagIds": []
+            }))).unwrap();
         let settings = |conn: &Connection| -> Vec<(String, String)> {
             conn.prepare("SELECT key,value FROM settings ORDER BY key").unwrap()
                 .query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().collect::<Result<_,_>>().unwrap()

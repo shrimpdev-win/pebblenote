@@ -3,6 +3,7 @@ import { t } from "../i18n";
 import type { Clip } from "../lib/api";
 import { uiZoom } from "../lib/theme";
 import { isComposingKey } from "../lib/keyboard";
+import { validateSourceExe } from "../lib/exclusions";
 import { TrashIcon } from "../lib/TrashIcon";
 import styles from "./Flyout.module.css";
 
@@ -115,17 +116,20 @@ export interface ClipActions {
   copyPath: () => void;
   copyImageText: () => void;
   togglePin: () => void;
+  manageTags: () => void;
   toNote: () => void;
   preview: () => void;
   saveFile: () => void;
   pasteAsFile: () => void;
   openLink: () => void;
+  excludeApp: () => void;
   remove: () => void;
 }
 
 export function clipMenu(clip: Clip, a: ClipActions): MenuEntry[] {
   const isImage = clip.kind === "image" && !!clip.blobHash;
   const hasPreview = !!clip.blobHash && (clip.kind === "image" || clip.kind === "files");
+  const canExcludeApp = validateSourceExe(clip.sourceExe) !== null;
   const entries: MenuEntry[] = [
     { label: t("menu.paste"), shortcut: "Enter", run: a.paste },
   ];
@@ -138,9 +142,11 @@ export function clipMenu(clip: Clip, a: ClipActions): MenuEntry[] {
   if (clip.kind === "link") entries.push({ label: t("menu.openLink"), run: a.openLink });
   entries.push("separator");
   entries.push({ label: clip.pinned ? t("menu.unpin") : t("menu.pin"), shortcut: "Ctrl+P", run: a.togglePin });
+  entries.push({ label: t("menu.tags"), run: a.manageTags });
   entries.push({ label: t("menu.toNote"), shortcut: "Ctrl+M", run: a.toNote });
-  if (hasPreview) entries.push({ label: t("menu.preview"), shortcut: "Space", run: a.preview });
+  entries.push({ label: hasPreview ? t("menu.preview") : t("menu.detail"), shortcut: "Space", run: a.preview });
   if (isImage) entries.push({ label: t("menu.saveFile"), shortcut: "Ctrl+S", run: a.saveFile });
+  if (canExcludeApp) entries.push({ label: t("menu.excludeApp"), run: a.excludeApp });
   entries.push("separator");
   entries.push({ label: t("menu.delete"), shortcut: "Del", danger: true, run: a.remove });
   return entries;

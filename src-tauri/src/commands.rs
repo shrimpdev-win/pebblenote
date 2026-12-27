@@ -2,8 +2,9 @@ use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::clipboard::writer;
-use crate::db::clips::{self, Clip, ListQuery};
+use crate::db::clips::{self, Clip, ClipDetail, ListQuery};
 use crate::db::notes::{self, Note};
+use crate::db::tags::{self, Tag};
 use crate::db::{now_ms, settings};
 use crate::error::{AppError, AppResult};
 use crate::i18n::{t, tf};
@@ -180,7 +181,98 @@ pub async fn clip_delete(app: AppHandle, state: State<'_, AppState>, ids: Vec<i6
     crate::lifecycle::ensure_available()?;
     let n = clips::delete(&*state.pool.get()?, &ids)?;
     let _ = app.emit("clip://removed", serde_json::json!({ "ids": ids }));
+    let _ = app.emit("tags://changed", ());
     Ok(n)
+}
+
+#[tauri::command(async)]
+pub fn clip_detail(state: State<'_, AppState>, id: i64) -> AppResult<ClipDetail> {
+    clips::detail(&*state.pool.get()?, id)?.ok_or_else(|| AppError::Other(t("err.clipNotFound")))
+}
+
+#[tauri::command(async)]
+pub fn tags_list(state: State<'_, AppState>) -> AppResult<Vec<Tag>> {
+    tags::list(&*state.pool.get()?)
+}
+
+#[tauri::command(async)]
+pub fn tag_create(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    name: String,
+    color: Option<String>,
+) -> AppResult<Tag> {
+    let tag = tags::create(&*state.pool.get()?, &name, color.as_deref(), now_ms())?;
+    let _ = app.emit("tags://changed", ());
+    Ok(tag)
+}
+
+#[tauri::command(async)]
+pub fn tag_update(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: i64,
+    name: Option<String>,
+    color: Option<String>,
+) -> AppResult<Tag> {
+    let tag = tags::update(&*state.pool.get()?, id, name.as_deref(), color.as_deref())?;
+    let _ = app.emit("tags://changed", ());
+    Ok(tag)
+}
+
+#[tauri::command(async)]
+pub fn tag_delete(app: AppHandle, state: State<'_, AppState>, id: i64) -> AppResult<bool> {
+    let _storage = crate::storage::lock();
+    let mut conn = state.pool.get()?;
+    let deleted = tags::delete(&conn, id)?;
+    let pruned_rules = if deleted {
+        settings::prune_tag_from_app_rules(&mut conn, id)?
+    } else {
+        None
+    };
+    drop(conn);
+    if let Some(rules) = pruned_rules.clone() {
+        state.set_app_rules(rules);
+    }
+    drop(_storage);
+    if deleted {
+        crate::tag_panel::prune_deleted_tag(&app, id);
+        let _ = app.emit("tags://changed", ());
+        let _ = app.emit("clip://updated", serde_json::json!({ "tagDeleted": id }));
+        if pruned_rules.is_some() {
+            broadcast_settings(&app);
+        }
+    }
+    Ok(deleted)
+}
+
+#[tauri::command(async)]
+pub fn clip_tag_toggle(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    clip_id: i64,
+    tag_id: i64,
+    assigned: bool,
+) -> AppResult<Option<Clip>> {
+    let conn = state.pool.get()?;
+    tags::set_clip_tag(&conn, clip_id, tag_id, assigned, now_ms())?;
+    let _ = app.emit("tags://changed", ());
+    let _ = app.emit("clip://updated", serde_json::json!({ "id": clip_id }));
+    clips::get(&conn, clip_id)
+}
+
+#[tauri::command(async)]
+pub fn clips_tag_many(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    clip_ids: Vec<i64>,
+    tag_id: i64,
+    assigned: bool,
+) -> AppResult<usize> {
+    let changed = tags::set_clip_tag_many(&*state.pool.get()?, &clip_ids, tag_id, assigned, now_ms())?;
+    let _ = app.emit("tags://changed", ());
+    let _ = app.emit("clip://updated", serde_json::json!({ "ids": clip_ids }));
+    Ok(changed)
 }
 
 #[tauri::command]
@@ -301,19 +393,76 @@ pub async fn note_save(
     app: AppHandle, state: State<'_, AppState>, id: i64, title: String,
     doc: String, content_text: String, content_md: String, blob_hashes: Vec<String>,
     checkpoint_failed: Option<bool>, session: Option<String>, title_edited: Option<bool>,
+    draft_at: Option<i64>,
 ) -> AppResult<()> {
     let _storage = crate::storage::lock();
-    // The recovery journal could not take this revision; the database save still goes ahead,
-    // but only after the older journal record that would win on the next load is set aside.
-    if checkpoint_failed == Some(true) {
-        crate::drafts::supersede_before_save(&state.paths, id, session.as_deref().unwrap_or_default())?;
-    }
     let mut conn = state.pool.get()?;
     let content = notes::Content { doc: &doc, text: &content_text, markdown: &content_md, blobs: &blob_hashes };
-    let new_title = (title_edited != Some(false)).then_some(title.as_str());
-    notes::save_revision(&mut conn, id, new_title, &content, now_ms())?;
-    crate::drafts::clear_saved(&state.paths, id, &title, &content)?;
+    commit_note_save(
+        &mut conn,
+        &state.paths,
+        id,
+        &title,
+        &content,
+        checkpoint_failed == Some(true),
+        session.as_deref().unwrap_or_default(),
+        title_edited != Some(false),
+        draft_at,
+        now_ms(),
+    )?;
     let _ = app.emit("note://changed", serde_json::json!({ "id": id }));
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn commit_note_save(
+    conn: &mut r2d2_sqlite::rusqlite::Connection,
+    paths: &crate::paths::AppPaths,
+    id: i64,
+    title: &str,
+    content: &notes::Content<'_>,
+    checkpoint_failed: bool,
+    session: &str,
+    title_edited: bool,
+    draft_at: Option<i64>,
+    saved_at: i64,
+) -> AppResult<()> {
+    let failed_draft_at = if checkpoint_failed {
+        match draft_at {
+            Some(at) if at >= 0 => Some(at),
+            _ => return Err(AppError::Other("Missing or invalid draft timestamp for failed checkpoint save".into())),
+        }
+    } else {
+        None
+    };
+    notes::validate_content(content)?;
+    let identity = notes::active_identity(conn, id)?
+        .ok_or_else(|| AppError::Other(t("err.noteNotFound")))?;
+    // The recovery journal could not take this revision; the database save still goes ahead,
+    // after moving aside any older (not newer) journal record. If the DB write fails, restore it.
+    let superseded = if let Some(at) = failed_draft_at {
+        crate::drafts::supersede_before_save_for(paths, identity, session, at)?
+    } else {
+        None
+    };
+    let new_title = title_edited.then_some(title);
+    if let Err(save_error) = notes::save_revision(conn, id, new_title, content, saved_at) {
+        if let Some(superseded) = superseded {
+            let kept = superseded.kept_path().to_path_buf();
+            if let Err(restore_error) = superseded.restore() {
+                return Err(AppError::Other(format!(
+                    "{save_error}; failed to restore superseded draft {}: {restore_error}",
+                    kept.display()
+                )));
+            }
+        }
+        return Err(save_error);
+    }
+    if let Some(at) = failed_draft_at {
+        crate::drafts::record_commit_watermark(paths, identity, at)?;
+    } else {
+        crate::drafts::clear_saved(paths, id, title, content)?;
+    }
     Ok(())
 }
 
@@ -554,7 +703,11 @@ pub struct AppSettings {
     retention_days: Option<u32>,
     max_items: Option<u32>,
     capture_images: Option<bool>,
+    /// Read-only in `settings_update`; use `set_app_exclusion` / `upsert_app_rule` for atomic updates.
+    #[serde(skip_deserializing)]
     excluded_apps: Option<Vec<String>>,
+    #[serde(skip_deserializing)]
+    app_rules: Option<Vec<settings::AppRule>>,
     default_note_color: Option<String>,
     clipboard_colors: Option<settings::ClipboardColors>,
     clipboard_tab_display: Option<String>,
@@ -586,12 +739,19 @@ pub(crate) fn broadcast_settings(app: &AppHandle) {
 fn read_settings(app: &AppHandle, state: &AppState) -> AppResult<AppSettings> {
     let startup = crate::autostart::snapshot(app);
     let conn = state.pool.get()?;
+    read_settings_from_conn(&conn, startup)
+}
+
+fn read_settings_from_conn(
+    conn: &r2d2_sqlite::rusqlite::Connection,
+    startup: crate::autostart::Status,
+) -> AppResult<AppSettings> {
     // Before themes existed, `theme` held system/light/dark; read that as the Fluent mode.
-    let stored: String = settings::get_or(&conn, settings::THEME, "fluent".to_string())?;
+    let stored: String = settings::get_or(conn, settings::THEME, "fluent".to_string())?;
     let (theme, legacy_mode) = if settings::MODES.contains(&stored.as_str()) { ("fluent".to_string(), Some(stored)) } else { (stored, None) };
     let mode = match legacy_mode {
         Some(m) => m,
-        None => settings::get_or(&conn, settings::MODE, "system".to_string())?,
+        None => settings::get_or(conn, settings::MODE, "system".to_string())?,
     };
     Ok(AppSettings {
         autostart: startup.autostart,
@@ -600,28 +760,29 @@ fn read_settings(app: &AppHandle, state: &AppState) -> AppResult<AppSettings> {
         autostart_revision: Some(startup.autostart_revision),
         theme: Some(theme),
         mode: Some(mode),
-        font_size: Some(settings::get_or(&conn, settings::FONT_SIZE, settings::DEFAULT_FONT_SIZE)?),
-        window_mica: Some(settings::get_or(&conn, settings::WINDOW_MICA, false)?),
+        font_size: Some(settings::get_or(conn, settings::FONT_SIZE, settings::DEFAULT_FONT_SIZE)?),
+        window_mica: Some(settings::get_or(conn, settings::WINDOW_MICA, false)?),
         mica_supported: Some(crate::panels::mica_supported()),
-        language: Some(settings::get_or(&conn, settings::LANGUAGE, "system".to_string())?),
+        language: Some(settings::get_or(conn, settings::LANGUAGE, "system".to_string())?),
         resolved_language: Some(crate::i18n::current().code().to_string()),
         system_language: Some(crate::i18n::Lang::resolve("system").code().to_string()),
-        retention_days: Some(settings::get_or(&conn, settings::RETENTION_DAYS, settings::DEFAULT_RETENTION_DAYS)?),
-        max_items: Some(settings::get_or(&conn, settings::MAX_ITEMS, settings::DEFAULT_MAX_ITEMS)?),
-        capture_images: Some(settings::get_or(&conn, settings::CAPTURE_IMAGES, true)?),
-        excluded_apps: Some(settings::excluded_apps(&conn)?),
-        default_note_color: Some(settings::default_note_color(&conn)?),
-        clipboard_colors: Some(settings::clipboard_colors(&conn)?),
-        clipboard_tab_display: Some(settings::clipboard_tab_display(&conn)?),
-        default_note_transparent: Some(settings::default_note_transparent(&conn)?),
-        default_note_opacity: Some(i64::from(settings::default_note_opacity(&conn)?)),
-        note_title_always_visible: Some(settings::note_title_always_visible(&conn)?),
-        note_snap: Some(settings::note_snap(&conn)?),
-        default_note_bg: settings::default_note_bg(&conn)?,
-        default_note_bg_choices: Some(settings::default_note_bg_choices(&conn)?),
+        retention_days: Some(settings::get_or(conn, settings::RETENTION_DAYS, settings::DEFAULT_RETENTION_DAYS)?),
+        max_items: Some(settings::get_or(conn, settings::MAX_ITEMS, settings::DEFAULT_MAX_ITEMS)?),
+        capture_images: Some(settings::get_or(conn, settings::CAPTURE_IMAGES, true)?),
+        excluded_apps: Some(settings::excluded_apps(conn)?),
+        app_rules: Some(settings::app_rules(conn)?),
+        default_note_color: Some(settings::default_note_color(conn)?),
+        clipboard_colors: Some(settings::clipboard_colors(conn)?),
+        clipboard_tab_display: Some(settings::clipboard_tab_display(conn)?),
+        default_note_transparent: Some(settings::default_note_transparent(conn)?),
+        default_note_opacity: Some(i64::from(settings::default_note_opacity(conn)?)),
+        note_title_always_visible: Some(settings::note_title_always_visible(conn)?),
+        note_snap: Some(settings::note_snap(conn)?),
+        default_note_bg: settings::default_note_bg(conn)?,
+        default_note_bg_choices: Some(settings::default_note_bg_choices(conn)?),
         clear_default_note_bg: None,
-        note_backgrounds: Some(settings::note_backgrounds(&conn)?),
-        custom_app_icon: settings::custom_app_icon(&conn)?,
+        note_backgrounds: Some(settings::note_backgrounds(conn)?),
+        custom_app_icon: settings::custom_app_icon(conn)?,
         clear_custom_app_icon: None,
     })
 }
@@ -660,6 +821,56 @@ fn spawn_retention(app: &AppHandle) {
     });
 }
 
+struct SettingsUpdateEffects {
+    effects_changed: bool,
+    language_changed: Option<crate::i18n::Lang>,
+    retention_changed: bool,
+    icon_changed: bool,
+}
+
+fn apply_settings_patch(
+    conn: &r2d2_sqlite::rusqlite::Connection,
+    patch: &AppSettings,
+) -> AppResult<SettingsUpdateEffects> {
+    let effects_changed = patch.theme.is_some() || patch.mode.is_some() || patch.window_mica.is_some();
+    if let Some(theme) = patch.theme.as_deref().filter(|&t| settings::THEMES.contains(&t)) {
+        settings::set(conn, settings::THEME, &theme)?;
+    }
+    if let Some(mode) = patch.mode.as_deref().filter(|&m| settings::MODES.contains(&m)) {
+        settings::set(conn, settings::MODE, &mode)?;
+    }
+    if let Some(size) = patch.font_size.filter(|s| settings::FONT_SIZES.contains(s)) {
+        settings::set(conn, settings::FONT_SIZE, &size)?;
+    }
+    if let Some(on) = patch.window_mica {
+        settings::set(conn, settings::WINDOW_MICA, &on)?;
+    }
+    let language_changed = match patch.language.as_deref().filter(|&l| l == "system" || crate::i18n::Lang::SETTINGS.contains(&l)) {
+        Some(lang) => {
+            settings::set(conn, settings::LANGUAGE, &lang)?;
+            Some(crate::i18n::Lang::resolve(lang))
+        }
+        None => None,
+    };
+    let retention_changed = patch.retention_days.is_some() || patch.max_items.is_some();
+    if let Some(days) = patch.retention_days {
+        settings::set(conn, settings::RETENTION_DAYS, &days)?;
+    }
+    if let Some(max) = patch.max_items {
+        settings::set(conn, settings::MAX_ITEMS, &max)?;
+    }
+    if let Some(on) = patch.capture_images {
+        settings::set(conn, settings::CAPTURE_IMAGES, &on)?;
+    }
+    let icon_changed = apply_appearance_settings(conn, patch)?;
+    Ok(SettingsUpdateEffects {
+        effects_changed,
+        language_changed,
+        retention_changed,
+        icon_changed,
+    })
+}
+
 /// Applies the fields present in `patch` and broadcasts the result to every window.
 #[tauri::command]
 pub async fn settings_update(app: AppHandle, state: State<'_, AppState>, mut patch: AppSettings) -> AppResult<AppSettings> {
@@ -679,61 +890,24 @@ pub async fn settings_update(app: AppHandle, state: State<'_, AppState>, mut pat
     crate::lifecycle::ensure_available()?;
     let mut pooled = state.pool.get()?;
     let conn = pooled.transaction()?;
-    let effects_changed = patch.theme.is_some() || patch.mode.is_some() || patch.window_mica.is_some();
-    if let Some(theme) = patch.theme.as_deref().filter(|&t| settings::THEMES.contains(&t)) {
-        settings::set(&conn, settings::THEME, &theme)?;
-    }
-    if let Some(mode) = patch.mode.as_deref().filter(|&m| settings::MODES.contains(&m)) {
-        settings::set(&conn, settings::MODE, &mode)?;
-    }
-    if let Some(size) = patch.font_size.filter(|s| settings::FONT_SIZES.contains(s)) {
-        settings::set(&conn, settings::FONT_SIZE, &size)?;
-    }
-    if let Some(on) = patch.window_mica {
-        settings::set(&conn, settings::WINDOW_MICA, &on)?;
-    }
-    let language_changed = match patch.language.as_deref().filter(|&l| l == "system" || crate::i18n::Lang::SETTINGS.contains(&l)) {
-        Some(lang) => {
-            settings::set(&conn, settings::LANGUAGE, &lang)?;
-            Some(crate::i18n::Lang::resolve(lang))
-        }
-        None => None,
-    };
-    let retention_changed = patch.retention_days.is_some() || patch.max_items.is_some();
-    if let Some(days) = patch.retention_days {
-        settings::set(&conn, settings::RETENTION_DAYS, &days)?;
-    }
-    if let Some(max) = patch.max_items {
-        settings::set(&conn, settings::MAX_ITEMS, &max)?;
-    }
-    if let Some(on) = patch.capture_images {
-        settings::set(&conn, settings::CAPTURE_IMAGES, &on)?;
-    }
-    let mut excluded_apps = None;
-    if let Some(apps) = patch.excluded_apps.as_ref() {
-        let cleaned: Vec<String> = apps.iter().map(|a| a.trim().to_string()).filter(|a| !a.is_empty()).collect();
-        settings::set(&conn, settings::EXCLUDED_APPS, &cleaned)?;
-        excluded_apps = Some(cleaned);
-    }
-    let icon_changed = apply_appearance_settings(&conn, &patch)?;
+    let applied = apply_settings_patch(&conn, &patch)?;
     conn.commit()?;
     drop(pooled);
-    if let Some(language) = language_changed { crate::i18n::set(language); }
+    if let Some(language) = applied.language_changed { crate::i18n::set(language); }
     if let Some(on) = patch.capture_images { state.set_capture_images(on); }
-    if let Some(apps) = excluded_apps { state.set_excluded_apps(apps); }
     // Native setters may synchronously dispatch to the UI thread. Never keep the
     // storage gate or a pooled connection while waiting for those setters.
     drop(storage);
-    if language_changed.is_some() {
+    if applied.language_changed.is_some() {
         crate::apply_language(&app);
     }
-    if retention_changed {
+    if applied.retention_changed {
         spawn_retention(&app);
     }
-    if effects_changed {
+    if applied.effects_changed {
         crate::panels::apply_effects(&app);
     }
-    if icon_changed {
+    if applied.icon_changed {
         crate::tray::apply_app_icon(&app);
     }
     let current = read_settings(&app, &state)?;
@@ -1146,6 +1320,18 @@ pub fn data_open_folder(app: AppHandle, state: State<'_, AppState>) -> AppResult
         .map_err(|e| AppError::Other(tf("err.openFolder", &[("e", &e)])))
 }
 
+/// Fixed official release page; server responses never supply navigation URLs.
+pub const OFFICIAL_UPDATE_PAGE: &str = "https://shrimpdev.win/ko/programs/pebblenote/";
+
+/// Opens the fixed official PebbleNote download page in the default browser after an explicit user click.
+#[tauri::command]
+pub async fn open_update_page(app: AppHandle) -> AppResult<()> {
+    use tauri_plugin_opener::OpenerExt;
+    app.opener()
+        .open_url(OFFICIAL_UPDATE_PAGE, None::<&str>)
+        .map_err(|e| AppError::Other(tf("err.openLink", &[("e", &e)])))
+}
+
 /// Opens the bundled third-party license notices (PRD-0.2 F-02).
 #[tauri::command]
 pub fn open_licenses(app: AppHandle) -> AppResult<()> {
@@ -1409,18 +1595,10 @@ pub async fn data_restore(app: AppHandle, state: State<'_, AppState>, name: Opti
     let guard = crate::lifecycle::flush_all(&app).await?;
     let was_paused = state.is_capture_paused();
     state.set_capture_paused(true);
-    let result = (|| -> AppResult<()> {
+    let result = {
         let _storage = crate::storage::lock();
-        if crate::backup::missing_images(&candidate, &state.paths)? > missing {
-            return Err(AppError::Other(t("err.restoreImagesChanged")));
-        }
-        crate::drafts::archive_before_restore(&state.paths)?;
-        crate::backup::stage_restore(&*state.pool.get()?, &state.paths, &candidate, crate::db::migrations::latest_version())?;
-        if let Err(error) = blob::BlobStore::new(&state.paths).clear_upload_leases() {
-            log::warn!("restoration staged but retained image recovery record: {error}");
-        }
-        Ok(())
-    })();
+        stage_restore_operation(&state.pool, &state.paths, &candidate, missing)
+    };
     if let Err(error) = result {
         state.set_capture_paused(was_paused);
         return Err(error);
@@ -1428,6 +1606,44 @@ pub async fn data_restore(app: AppHandle, state: State<'_, AppState>, name: Opti
     log::info!("restore staged from {}; restarting", source.display());
     std::mem::forget(guard);
     app.restart();
+}
+
+/// Validates drafts, prepares the restore candidate in a temp file, archives active drafts
+/// with rollback, and promotes `restore-pending.db` only after every stage succeeds.
+fn stage_restore_operation(
+    pool: &crate::db::Pool,
+    paths: &crate::paths::AppPaths,
+    candidate: &std::path::Path,
+    expected_missing_images: usize,
+) -> AppResult<()> {
+    if crate::backup::missing_images(candidate, paths)? > expected_missing_images {
+        return Err(AppError::Other(t("err.restoreImagesChanged")));
+    }
+    crate::drafts::validate_before_restore(paths)?;
+    let staged = crate::backup::prepare_restore(&*pool.get()?, paths, candidate, crate::db::migrations::latest_version())?;
+    let archive = match crate::drafts::archive_before_restore_reversible(paths) {
+        Ok(archive) => archive,
+        Err(archive_error) => {
+            if let Err(discard_error) = staged.discard() {
+                return Err(AppError::Other(format!(
+                    "{archive_error}; failed to discard temporary staged restore: {discard_error}"
+                )));
+            }
+            return Err(archive_error);
+        }
+    };
+    if let Err(promote_error) = staged.promote() {
+        if let Err(rollback_error) = archive.rollback() {
+            return Err(AppError::Other(format!(
+                "{promote_error}; {rollback_error}"
+            )));
+        }
+        return Err(promote_error);
+    }
+    if let Err(error) = blob::BlobStore::new(paths).clear_upload_leases() {
+        log::warn!("restoration staged but retained image recovery record: {error}");
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1535,10 +1751,16 @@ mod appearance_tests {
     #[test]
     fn startup_patch_isolated_before_external_effects_and_readonly_fields_are_ignored() {
         let mut patch: AppSettings = serde_json::from_value(serde_json::json!({
-            "autostart": true, "autostartError": "fake", "autostartBusy": true, "autostartRevision": 99
+            "autostart": true, "autostartError": "fake", "autostartBusy": true, "autostartRevision": 99,
+            "excludedApps": ["Stale.exe"]
         })).unwrap();
         assert_eq!(take_autostart_patch(&mut patch).unwrap(), Some(true));
-        assert!(patch.autostart_error.is_none() && patch.autostart_busy.is_none() && patch.autostart_revision.is_none());
+        assert!(
+            patch.autostart_error.is_none()
+                && patch.autostart_busy.is_none()
+                && patch.autostart_revision.is_none()
+                && patch.excluded_apps.is_none()
+        );
         for value in [
             serde_json::json!({"autostart": true, "theme": "paper"}),
             serde_json::json!({"autostart": true, "clearDefaultNoteBg": true}),
@@ -1550,6 +1772,62 @@ mod appearance_tests {
         let mut appearance: AppSettings = serde_json::from_value(serde_json::json!({"theme":"paper"})).unwrap();
         assert_eq!(take_autostart_patch(&mut appearance).unwrap(), None);
         assert_eq!(appearance.theme.as_deref(), Some("paper"));
+    }
+
+    #[test]
+    fn stale_settings_patch_preserves_excluded_apps_and_full_read_returns_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = crate::paths::AppPaths::at(dir.path().to_path_buf());
+        paths.ensure().unwrap();
+        let pool = crate::db::open(&paths.db).unwrap();
+        let state = AppState::new(pool, paths);
+
+        // Simulate a newly registered exclusion from the flyout.
+        let expected_apps = {
+            let mut conn = state.pool.get().unwrap();
+            let updated = settings::update_excluded_app(&mut conn, "FlyoutAdded.exe", true).unwrap();
+            state.set_excluded_apps(updated.clone());
+            updated
+        };
+        assert!(expected_apps.iter().any(|exe| exe == "FlyoutAdded.exe"));
+
+        // An outdated settings_update payload still carries an old excludedApps array alongside other changes.
+        let stale_patch: AppSettings = serde_json::from_value(serde_json::json!({
+            "excludedApps": ["KeePass.exe"],
+            "retentionDays": 7,
+            "captureImages": false,
+            "theme": "paper",
+        }))
+        .unwrap();
+        assert!(stale_patch.excluded_apps.is_none());
+
+        {
+            let mut pooled = state.pool.get().unwrap();
+            let tx = pooled.transaction().unwrap();
+            apply_settings_patch(&tx, &stale_patch).unwrap();
+            tx.commit().unwrap();
+        }
+        if let Some(on) = stale_patch.capture_images {
+            state.set_capture_images(on);
+        }
+
+        // Other options were saved, while the newer exclusion survived in both DB and live policy cache.
+        let conn = state.pool.get().unwrap();
+        assert_eq!(settings::excluded_apps(&conn).unwrap(), expected_apps);
+        let source = crate::clipboard::source::SourceApp {
+            exe: Some("FlyoutAdded.exe".into()),
+            ..Default::default()
+        };
+        assert_eq!(state.exclusion_skip_reason(&source), Some("excluded_app"));
+        assert!(!state.capture_images());
+
+        // Full settings read still serializes excludedApps alongside the updated options.
+        let full = read_settings_from_conn(&conn, crate::autostart::Status::default()).unwrap();
+        let json = serde_json::to_value(&full).unwrap();
+        assert_eq!(json["excludedApps"], serde_json::json!(expected_apps));
+        assert_eq!(json["retentionDays"], 7);
+        assert_eq!(json["captureImages"], false);
+        assert_eq!(json["theme"], "paper");
     }
 
     fn background(hash: char) -> notes::Background {
@@ -2017,5 +2295,258 @@ mod appearance_tests {
         notes::patch(&conn, note.id, &notes::Patch { edit_locked: Some(true), ..Default::default() }, 9).unwrap();
         notes::patch(&conn, note.id, &notes::Patch { bg_opacity: Some(40), ..Default::default() }, 10).unwrap();
         assert!(notes::get(&conn, note.id).unwrap().unwrap().edit_locked);
+    }
+}
+
+#[cfg(test)]
+mod recovery_regression_tests {
+    use super::*;
+
+    fn synthetic_draft(text: &str, at: i64) -> crate::drafts::Draft {
+        crate::drafts::Draft {
+            version: 1,
+            title: "합성 복구 메모".into(),
+            doc: serde_json::json!({
+                "type": "doc",
+                "content": [{ "type": "paragraph", "content": [{ "type": "text", "text": text }] }]
+            }).to_string(),
+            text: text.into(),
+            markdown: text.into(),
+            blobs: vec![],
+            at,
+        }
+    }
+
+    #[test]
+    fn failed_restore_staging_preserves_drafts_watermarks_and_local_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = crate::paths::AppPaths::at(dir.path().join("profile"));
+        paths.ensure().unwrap();
+        let pool = crate::db::open(&paths.db).unwrap();
+        let conn = pool.get().unwrap();
+        let note = notes::create(&conn, &notes::NewNote { title: "원본 메모", at: 10, ..Default::default() }).unwrap();
+        let backup = crate::backup::create(&conn, &paths.backups).unwrap();
+
+        let saved = synthetic_draft("이미 저장된 내용", 100);
+        crate::drafts::open(&paths, &note, "sess-1").unwrap();
+        crate::drafts::put(&paths, &note, "sess-1".into(), 1, saved.clone()).unwrap();
+        let saved_content = notes::Content { doc: &saved.doc, text: &saved.text, markdown: &saved.markdown, blobs: &saved.blobs };
+        crate::drafts::clear_saved(&paths, note.id, &saved.title, &saved_content).unwrap();
+        let pending = synthetic_draft("미저장 편집본", 200);
+        crate::drafts::put(&paths, &note, "sess-1".into(), 2, pending.clone()).unwrap();
+
+        // Hold an open read transaction on a separate connection so WAL checkpoint is busy and stage_restore fails.
+        let reader = r2d2_sqlite::rusqlite::Connection::open(&paths.db).unwrap();
+        reader.execute_batch("BEGIN DEFERRED; SELECT count(*) FROM notes;").unwrap();
+        let err = stage_restore_operation(&pool, &paths, &backup, 0);
+        assert!(err.is_err(), "busy WAL checkpoint must fail restore staging");
+        reader.execute_batch("ROLLBACK;").unwrap();
+        drop(reader);
+
+        assert!(!paths.root.join("restore-pending.db").exists());
+        assert!(!paths.root.join("draft-local-invalidated").exists(), "failed restore must not permanently disable local draft recovery");
+        let reopened = crate::drafts::open(&paths, &note, "sess-2").unwrap();
+        assert_eq!(reopened.local_after, Some(100), "commit watermark must survive a failed restore");
+        assert_eq!(reopened.checkpoint.unwrap().draft.text, "미저장 편집본", "active draft must remain intact");
+
+        // Once the database is idle, staging succeeds and archives previous drafts cleanly.
+        stage_restore_operation(&pool, &paths, &backup, 0).unwrap();
+        assert!(paths.root.join("restore-pending.db").exists());
+        assert!(paths.root.join("draft-local-invalidated").exists());
+        let after = crate::drafts::open(&paths, &note, "sess-3").unwrap();
+        assert!(after.checkpoint.is_none());
+        assert_eq!(after.local_after, None);
+    }
+
+    #[test]
+    fn save_after_failed_checkpoint_advances_commit_watermark_for_restart_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = crate::paths::AppPaths::at(dir.path().join("profile"));
+        paths.ensure().unwrap();
+        let pool = crate::db::open(&paths.db).unwrap();
+        let mut conn = pool.get().unwrap();
+        let note = notes::create(&conn, &notes::NewNote { title: "제목1", at: 10, ..Default::default() }).unwrap();
+
+        let v1 = synthetic_draft("첫 번째 저장", 100);
+        crate::drafts::open(&paths, &note, "live-session").unwrap();
+        crate::drafts::put(&paths, &note, "live-session".into(), 1, v1.clone()).unwrap();
+        let v1_content = notes::Content { doc: &v1.doc, text: &v1.text, markdown: &v1.markdown, blobs: &v1.blobs };
+        commit_note_save(&mut conn, &paths, note.id, &v1.title, &v1_content, false, "live-session", true, Some(v1.at), 110).unwrap();
+        assert_eq!(crate::drafts::open(&paths, &note, "live-session").unwrap().local_after, Some(100));
+
+        // Second edit's native checkpoint failed, so DB save proceeds with checkpoint_failed = true.
+        let v2 = synthetic_draft("체크포인트 실패 후 저장됨", 250);
+        let v2_content = notes::Content { doc: &v2.doc, text: &v2.text, markdown: &v2.markdown, blobs: &v2.blobs };
+        commit_note_save(&mut conn, &paths, note.id, &v2.title, &v2_content, true, "live-session", true, Some(v2.at), 260).unwrap();
+
+        // Simulate restart where browser localStorage did not flush removeItem for v2 (at=250).
+        let recovered = crate::drafts::open(&paths, &note, "restarted-session").unwrap();
+        assert!(recovered.checkpoint.is_none());
+        assert_eq!(recovered.local_after, Some(250), "watermark must advance to prevent resurrecting already-saved v2");
+        assert_eq!(notes::get(&conn, note.id).unwrap().unwrap().content_text, "체크포인트 실패 후 저장됨");
+    }
+
+    #[test]
+    fn failed_archive_during_restore_staging_preserves_drafts_and_never_leaves_pending_restore() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = crate::paths::AppPaths::at(dir.path().join("profile"));
+        paths.ensure().unwrap();
+        let pool = crate::db::open(&paths.db).unwrap();
+        let conn = pool.get().unwrap();
+        let note = notes::create(&conn, &notes::NewNote { title: "원본 메모", at: 10, ..Default::default() }).unwrap();
+        let backup = crate::backup::create(&conn, &paths.backups).unwrap();
+
+        let saved = synthetic_draft("이미 저장됨", 100);
+        crate::drafts::open(&paths, &note, "sess-1").unwrap();
+        crate::drafts::put(&paths, &note, "sess-1".into(), 1, saved.clone()).unwrap();
+        let saved_content = notes::Content { doc: &saved.doc, text: &saved.text, markdown: &saved.markdown, blobs: &saved.blobs };
+        crate::drafts::clear_saved(&paths, note.id, &saved.title, &saved_content).unwrap();
+        let pending_draft = synthetic_draft("미저장 초안", 200);
+        crate::drafts::put(&paths, &note, "sess-1".into(), 2, pending_draft).unwrap();
+
+        // Block draft-recovery creation with a regular file so archive_before_restore fails.
+        std::fs::write(paths.root.join("draft-recovery"), b"blocking file").unwrap();
+        assert!(stage_restore_operation(&pool, &paths, &backup, 0).is_err());
+        std::fs::remove_file(paths.root.join("draft-recovery")).unwrap();
+
+        assert!(!paths.root.join("restore-pending.db").exists(), "cancelled restore must not leave restore-pending.db");
+        assert!(!paths.root.join("draft-local-invalidated").exists(), "failed archive must not leave draft-local-invalidated");
+        let reopened = crate::drafts::open(&paths, &note, "sess-2").unwrap();
+        assert_eq!(reopened.local_after, Some(100));
+        assert_eq!(reopened.checkpoint.unwrap().draft.text, "미저장 초안");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn locked_commit_dir_during_restore_archive_rolls_back_drafts_and_never_leaves_pending() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let paths = crate::paths::AppPaths::at(dir.path().join("profile"));
+        paths.ensure().unwrap();
+        let pool = crate::db::open(&paths.db).unwrap();
+        let conn = pool.get().unwrap();
+        let note = notes::create(&conn, &notes::NewNote { title: "원본 메모", at: 10, ..Default::default() }).unwrap();
+        let backup = crate::backup::create(&conn, &paths.backups).unwrap();
+
+        let saved = synthetic_draft("이미 저장됨", 100);
+        crate::drafts::open(&paths, &note, "sess-1").unwrap();
+        crate::drafts::put(&paths, &note, "sess-1".into(), 1, saved.clone()).unwrap();
+        let saved_content = notes::Content { doc: &saved.doc, text: &saved.text, markdown: &saved.markdown, blobs: &saved.blobs };
+        crate::drafts::clear_saved(&paths, note.id, &saved.title, &saved_content).unwrap();
+        crate::drafts::put(&paths, &note, "sess-1".into(), 2, synthetic_draft("미저장 초안", 200)).unwrap();
+
+        // Readable (passes validate_before_restore) but blocks renaming draft-commits/ on Windows.
+        let commit_path = paths.root.join("draft-commits").join(format!("{}.json", note.id));
+        let lock = std::fs::OpenOptions::new().read(true).share_mode(1).open(&commit_path).unwrap();
+        assert!(stage_restore_operation(&pool, &paths, &backup, 0).is_err());
+        drop(lock);
+
+        assert!(!paths.root.join("restore-pending.db").exists());
+        assert!(!paths.root.join("draft-local-invalidated").exists());
+        let reopened = crate::drafts::open(&paths, &note, "sess-2").unwrap();
+        assert_eq!(reopened.local_after, Some(100));
+        assert_eq!(reopened.checkpoint.unwrap().draft.text, "미저장 초안");
+    }
+
+    #[test]
+    fn commit_note_save_db_failure_after_checkpoint_failure_preserves_previous_draft() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = crate::paths::AppPaths::at(dir.path().join("profile"));
+        paths.ensure().unwrap();
+        let pool = crate::db::open(&paths.db).unwrap();
+        let mut conn = pool.get().unwrap();
+        let note = notes::create(&conn, &notes::NewNote { title: "원본", at: 10, ..Default::default() }).unwrap();
+
+        let v1 = synthetic_draft("이전 네이티브 초안", 100);
+        crate::drafts::open(&paths, &note, "live-session").unwrap();
+        crate::drafts::put(&paths, &note, "live-session".into(), 1, v1).unwrap();
+
+        conn.execute_batch("CREATE TRIGGER fail_note_save BEFORE UPDATE ON notes BEGIN SELECT RAISE(FAIL, 'injected db write failure'); END;").unwrap();
+        let v2 = synthetic_draft("DB 실패 편집본", 200);
+        let v2_content = notes::Content { doc: &v2.doc, text: &v2.text, markdown: &v2.markdown, blobs: &v2.blobs };
+        assert!(commit_note_save(&mut conn, &paths, note.id, &v2.title, &v2_content, true, "live-session", true, Some(v2.at), 210).is_err());
+
+        let recovered = crate::drafts::open(&paths, &note, "restarted-session").unwrap();
+        assert_eq!(recovered.checkpoint.expect("previous draft must survive DB failure").draft.text, "이전 네이티브 초안");
+    }
+
+    #[test]
+    fn commit_note_save_with_checkpoint_failed_protects_newer_draft_and_rejects_missing_draft_at() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = crate::paths::AppPaths::at(dir.path().join("profile"));
+        paths.ensure().unwrap();
+        let pool = crate::db::open(&paths.db).unwrap();
+        let mut conn = pool.get().unwrap();
+        let note = notes::create(&conn, &notes::NewNote { title: "원본", at: 10, ..Default::default() }).unwrap();
+
+        crate::drafts::open(&paths, &note, "live-session").unwrap();
+        let newer = synthetic_draft("더 최신 초안", 200);
+        crate::drafts::put(&paths, &note, "live-session".into(), 2, newer).unwrap();
+
+        // Missing draft_at must be rejected instead of advancing watermark with saved_at wall clock.
+        let older = synthetic_draft("오래된 편집본", 100);
+        let older_content = notes::Content { doc: &older.doc, text: &older.text, markdown: &older.markdown, blobs: &older.blobs };
+        assert!(commit_note_save(&mut conn, &paths, note.id, &older.title, &older_content, true, "live-session", true, None, 500).is_err());
+
+        // Older checkpoint_failed save with draft_at=100 must not displace newer draft_at=200 on disk.
+        commit_note_save(&mut conn, &paths, note.id, &older.title, &older_content, true, "live-session", true, Some(older.at), 500).unwrap();
+        let recovered = crate::drafts::open(&paths, &note, "restarted-session").unwrap();
+        assert_eq!(recovered.checkpoint.expect("newer draft must not be displaced").draft.text, "더 최신 초안");
+        assert_eq!(recovered.local_after, Some(100), "watermark must use draft_at, not saved_at");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn commit_note_save_propagates_watermark_write_failure_instead_of_fake_success() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let paths = crate::paths::AppPaths::at(dir.path().join("profile"));
+        paths.ensure().unwrap();
+        let pool = crate::db::open(&paths.db).unwrap();
+        let mut conn = pool.get().unwrap();
+        let note = notes::create(&conn, &notes::NewNote { title: "제목", at: 10, ..Default::default() }).unwrap();
+
+        let v1 = synthetic_draft("첫 저장", 100);
+        crate::drafts::open(&paths, &note, "live-session").unwrap();
+        crate::drafts::put(&paths, &note, "live-session".into(), 1, v1.clone()).unwrap();
+        let v1_content = notes::Content { doc: &v1.doc, text: &v1.text, markdown: &v1.markdown, blobs: &v1.blobs };
+        commit_note_save(&mut conn, &paths, note.id, &v1.title, &v1_content, false, "live-session", true, Some(v1.at), 110).unwrap();
+
+        // Lock commit watermark file so atomic_write replacement fails while reading still succeeds.
+        let commit_path = paths.root.join("draft-commits").join(format!("{}.json", note.id));
+        let lock = std::fs::OpenOptions::new().read(true).share_mode(1).open(&commit_path).unwrap();
+        let v2 = synthetic_draft("워터마크 실패 저장", 250);
+        let v2_content = notes::Content { doc: &v2.doc, text: &v2.text, markdown: &v2.markdown, blobs: &v2.blobs };
+        let res = commit_note_save(&mut conn, &paths, note.id, &v2.title, &v2_content, true, "live-session", true, Some(v2.at), 260);
+        drop(lock);
+        assert!(res.is_err(), "watermark persistence failure must not return fake Ok");
+    }
+
+    #[test]
+    fn failed_restore_promote_rolls_back_archive_and_keeps_preexisting_invalidation() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = crate::paths::AppPaths::at(dir.path().join("profile"));
+        paths.ensure().unwrap();
+        let pool = crate::db::open(&paths.db).unwrap();
+        let conn = pool.get().unwrap();
+        let note = notes::create(&conn, &notes::NewNote { title: "원본 메모", at: 10, ..Default::default() }).unwrap();
+        let backup = crate::backup::create(&conn, &paths.backups).unwrap();
+
+        let saved = synthetic_draft("이미 저장됨", 100);
+        crate::drafts::open(&paths, &note, "sess-1").unwrap();
+        crate::drafts::put(&paths, &note, "sess-1".into(), 1, saved.clone()).unwrap();
+        let saved_content = notes::Content { doc: &saved.doc, text: &saved.text, markdown: &saved.markdown, blobs: &saved.blobs };
+        crate::drafts::clear_saved(&paths, note.id, &saved.title, &saved_content).unwrap();
+        crate::drafts::put(&paths, &note, "sess-1".into(), 2, synthetic_draft("미저장 초안", 200)).unwrap();
+
+        // Block promotion of restore-pending.db with a directory so promote() fails AFTER archiving.
+        std::fs::create_dir_all(paths.root.join("restore-pending.db")).unwrap();
+        assert!(stage_restore_operation(&pool, &paths, &backup, 0).is_err());
+        std::fs::remove_dir(paths.root.join("restore-pending.db")).unwrap();
+
+        assert!(!paths.root.join("draft-local-invalidated").exists(), "newly created invalidation marker must roll back");
+        let reopened = crate::drafts::open(&paths, &note, "sess-2").unwrap();
+        assert_eq!(reopened.local_after, Some(100));
+        assert_eq!(reopened.checkpoint.unwrap().draft.text, "미저장 초안");
     }
 }

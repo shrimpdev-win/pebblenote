@@ -39,42 +39,82 @@ pub fn start(app: &AppHandle) {
     }
 }
 
+struct MaintenanceOutcome {
+    removed_clips: Vec<i64>,
+    purged_notes: usize,
+    failed_trash_purges: usize,
+    backup_path: Option<std::path::PathBuf>,
+    gc_files: AppResult<usize>,
+}
+
+fn run_storage_cycle(
+    operation: &MutexGuard<'static, ()>,
+    conn: &Connection,
+    paths: &AppPaths,
+    now: i64,
+    min_blob_age: Duration,
+) -> AppResult<MaintenanceOutcome> {
+    let days = settings::get_or(conn, settings::RETENTION_DAYS, settings::DEFAULT_RETENTION_DAYS)?;
+    let max = settings::get_or(conn, settings::MAX_ITEMS, settings::DEFAULT_MAX_ITEMS)?;
+    let removed_clips = clips::prune(conn, now, days, max)?;
+    let cutoff = now - TRASH_DAYS * 86_400_000;
+    let retiring: Vec<i64> = conn
+        .prepare("SELECT id FROM notes WHERE deleted_at IS NOT NULL AND deleted_at < ?1 ORDER BY id")?
+        .query_map([cutoff], |row| row.get(0))?
+        .collect::<Result<_, _>>()?;
+    // Purge each expired trashed note independently so a single damaged draft/commit
+    // record never blocks other expired notes, daily backups, or clip-removal events.
+    // The damaged file remains untouched so image GC still fails closed.
+    let mut purged_notes = 0;
+    let mut failed_trash_purges = 0;
+    for id in retiring {
+        match crate::drafts::purge_note(conn, paths, id) {
+            Ok(()) => purged_notes += 1,
+            Err(e) => {
+                failed_trash_purges += 1;
+                log::warn!("retention: skipped expired trashed note {id}: {e}");
+            }
+        }
+    }
+    if purged_notes > 0 {
+        log::info!("retention: {purged_notes} notes purged from trash");
+    }
+    let backup_path = match daily_backup(paths) {
+        Ok(path) => path,
+        Err(e) => {
+            log::warn!("daily backup failed: {e}");
+            None
+        }
+    };
+    let gc_files = collect_images(operation, conn, paths, min_blob_age);
+    Ok(MaintenanceOutcome { removed_clips, purged_notes, failed_trash_purges, backup_path, gc_files })
+}
+
 pub fn run_once(app: &AppHandle) -> AppResult<()> {
     let state = app.state::<AppState>();
-    let (removed, files) = {
+    let outcome = {
         // All reference writers use the same lock. The snapshot and the deletion form
         // one operation, so neither a new reference nor another GC can interleave.
         let operation = crate::storage::lock();
         if crate::lifecycle::is_transitioning() { return Ok(()); }
         let conn = state.pool.get()?;
-        let days = settings::get_or(&conn, settings::RETENTION_DAYS, settings::DEFAULT_RETENTION_DAYS)?;
-        let max = settings::get_or(&conn, settings::MAX_ITEMS, settings::DEFAULT_MAX_ITEMS)?;
-        let now = db::now_ms();
-        let removed = clips::prune(&conn, now, days, max)?;
-        let cutoff = now - TRASH_DAYS * 86_400_000;
-        let retiring: Vec<i64> = conn.prepare("SELECT id FROM notes WHERE deleted_at IS NOT NULL AND deleted_at < ?1")?
-            .query_map([cutoff], |row| row.get(0))?.collect::<Result<_, _>>()?;
-        // A reused SQLite row id must never inherit an old browser-cache draft.
-        for id in &retiring { crate::drafts::retire_before_purge(&state.paths, *id)?; }
-        let purged = notes::purge_trash_before(&conn, cutoff)?;
-        for id in retiring { crate::drafts::discard_purged(&state.paths, id)?; }
-        if purged > 0 {
-            log::info!("retention: {purged} notes purged from trash");
-        }
-        match daily_backup(&state.paths) {
-            Ok(Some(path)) => log::info!("daily backup: {}", path.display()),
-            Ok(None) => {}
-            Err(e) => log::warn!("daily backup failed: {e}"),
-        }
-        let files = collect_images(&operation, &conn, &state.paths, BLOB_MIN_AGE);
-        (removed, files)
+        run_storage_cycle(&operation, &conn, &state.paths, db::now_ms(), BLOB_MIN_AGE)?
     };
-    // Pruning has already committed even when a damaged backup makes image GC fail closed.
-    if !removed.is_empty() {
-        let _ = app.emit("clip://removed", serde_json::json!({ "ids": removed }));
+    if let Some(path) = &outcome.backup_path {
+        log::info!("daily backup: {}", path.display());
     }
-    let files = files?;
-    log::info!("retention: {} clips, {} blob files removed", removed.len(), files);
+    // Pruning has already committed even when a damaged backup/draft makes image GC fail closed.
+    if !outcome.removed_clips.is_empty() {
+        let _ = app.emit("clip://removed", serde_json::json!({ "ids": outcome.removed_clips }));
+    }
+    let files = outcome.gc_files?;
+    log::info!(
+        "retention: {} clips, {} notes ({} skipped), {} blob files removed",
+        outcome.removed_clips.len(),
+        outcome.purged_notes,
+        outcome.failed_trash_purges,
+        files
+    );
     Ok(())
 }
 
@@ -248,5 +288,44 @@ mod tests {
         crate::drafts::clear_saved(&paths, note.id, &draft.title, &content).unwrap();
         assert_eq!(collect_images(&operation, &conn, &paths, Duration::ZERO).unwrap(), 0);
         assert!(!journal.exists());
+    }
+
+    #[test]
+    fn corrupt_expired_trash_draft_does_not_block_other_trash_daily_backup_or_clip_events() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = AppPaths::at(dir.path().join("profile"));
+        paths.ensure().unwrap();
+        let pool = db::open(&paths.db).unwrap();
+        let conn = pool.get().unwrap();
+        let store = BlobStore::new(&paths);
+        let orphan = "f".repeat(64);
+        old_file(&store, &orphan);
+
+        let now = 40 * 86_400_000i64;
+        let expired_at = now - (TRASH_DAYS + 2) * 86_400_000;
+        let old_clip = clips::upsert(&conn, &clips::NewClip {
+            text: Some("expired clip"), hash: "t:expired-clip", byte_size: 12, at: expired_at, ..Default::default()
+        }).unwrap().id;
+        let broken_note = notes::create(&conn, &notes::NewNote { title: "broken trash", at: 1, ..Default::default() }).unwrap();
+        let healthy_note = notes::create(&conn, &notes::NewNote { title: "healthy trash", at: 2, ..Default::default() }).unwrap();
+        notes::trash(&conn, broken_note.id, expired_at).unwrap();
+        notes::trash(&conn, healthy_note.id, expired_at).unwrap();
+
+        let drafts_dir = paths.root.join("drafts");
+        std::fs::create_dir_all(&drafts_dir).unwrap();
+        let broken_draft = drafts_dir.join(format!("{}.json", broken_note.id));
+        std::fs::write(&broken_draft, b"{truncated").unwrap();
+
+        let operation = crate::storage::lock();
+        let outcome = run_storage_cycle(&operation, &conn, &paths, now, Duration::ZERO).unwrap();
+        assert_eq!(outcome.removed_clips, vec![old_clip], "expired clips stay reported for UI sync");
+        assert_eq!(outcome.purged_notes, 1, "healthy expired trashed note is still purged");
+        assert_eq!(outcome.failed_trash_purges, 1, "damaged note is skipped, not fatal");
+        assert!(outcome.backup_path.is_some(), "daily backup still completes");
+        assert!(outcome.gc_files.is_err(), "image GC remains fail-closed while the damaged draft exists");
+        assert!(store.original(&orphan).exists(), "fail-closed GC preserves images");
+        assert!(notes::get(&conn, healthy_note.id).unwrap().is_none());
+        assert!(notes::get(&conn, broken_note.id).unwrap().is_some());
+        assert_eq!(std::fs::read(&broken_draft).unwrap(), b"{truncated");
     }
 }
