@@ -43,6 +43,12 @@
 
 .searchBox:focus-within {
   border-color: var(--accent);
+  box-shadow: 0 0 0 1px var(--accent);
+}
+
+.panel .searchBox input:focus-visible,
+.panel .editRow input:focus-visible {
+  outline: none;
 }
 
 .searchBox input {

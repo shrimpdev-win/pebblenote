@@ -57,7 +57,8 @@
 .quickRow {
   flex: none;
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: auto auto;
+  justify-content: stretch;
   gap: 6px;
   padding: 8px 10px;
   border-bottom: 1px solid var(--line);
@@ -65,8 +66,9 @@
 }
 
 .quickRow button {
+  min-width: 0;
   height: 27px;
-  padding: 0 8px;
+  padding: 0 6px;
   border: 1px solid var(--line-strong);
   border-radius: var(--radius-btn);
   background: var(--input-bg);
@@ -93,6 +95,9 @@
   flex: 1 1 auto;
   min-height: 0;
   overflow-y: auto;
+}
+
+.actionsInner {
   padding: 8px;
   display: flex;
   flex-direction: column;
@@ -104,15 +109,20 @@
   align-items: center;
   gap: 8px;
   min-height: 32px;
-  padding: 6px 10px;
+  padding: 5px 10px;
   border: 1px solid transparent;
   border-radius: 7px;
   background: transparent;
   color: var(--text);
   font: inherit;
   font-size: 12.5px;
+  line-height: 1.3;
   text-align: left;
   cursor: pointer;
+}
+
+.actionBtn > span[aria-hidden="true"] {
+  line-height: 1;
 }
 
 .actionBtn:hover:not(:disabled) {
@@ -259,6 +269,15 @@
 .tagAdd button:disabled {
   opacity: 0.5;
   cursor: default;
+}
+
+.error {
+  flex: none;
+  padding: 6px 10px;
+  font-size: 11px;
+  color: var(--danger-text);
+  border-top: 1px solid var(--line);
+  word-break: break-word;
 }
 
 .foot {

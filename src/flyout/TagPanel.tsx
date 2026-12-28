@@ -28,40 +28,72 @@ export default function TagPanel({ themeVersion }: { themeVersion: number }) {
   const rootRef = useRef<HTMLDivElement>(null);
   const searchRef = useRef<HTMLInputElement>(null);
   const editInputRef = useRef<HTMLInputElement>(null);
+  const tagsReqRef = useRef(0);
 
   const loadTags = useCallback(async () => {
+    const req = ++tagsReqRef.current;
     try {
       const list = await api.tagsList();
-      setTags(list);
+      if (req === tagsReqRef.current) setTags(list);
     } catch (e) {
-      setError(errorText(e));
+      if (req === tagsReqRef.current) setError(errorText(e));
     }
+  }, []);
+
+  const closePanel = useCallback(() => {
+    void api.tagPanelClose().catch((e) => {
+      setError(errorText(e));
+    });
   }, []);
 
   useEffect(() => {
     let disposed = false;
-    void Promise.all([api.tagsList(), api.tagPanelGetFilter()])
-      .then(([list, currentFilter]) => {
-        if (disposed) return;
-        setTags(list);
-        setFilter(currentFilter);
-        setLoaded(true);
-      })
-      .catch((e) => {
-        if (!disposed) {
-          setError(errorText(e));
-          setLoaded(true);
-        }
-      });
-
+    let receivedLiveFilter = false;
     const subs = [
       listen("tags://changed", () => { if (!disposed) void loadTags(); }),
       listen<TagFilter>("tagpanel://filter", (event) => {
-        if (!disposed) setFilter(event.payload);
+        if (disposed || !event.payload) return;
+        receivedLiveFilter = true;
+        setFilter(event.payload);
       }),
     ];
+
+    const subscribeAndLoad = async () => {
+      try {
+        await Promise.all(subs);
+      } catch (e) {
+        if (!disposed) setError(errorText(e));
+      }
+      if (disposed) return;
+
+      const tagsReq = ++tagsReqRef.current;
+      const [tagsRes, filterRes] = await Promise.allSettled([api.tagsList(), api.tagPanelGetFilter()]);
+      if (disposed) return;
+
+      if (tagsRes.status === "fulfilled") {
+        if (tagsReq === tagsReqRef.current) setTags(tagsRes.value);
+      } else {
+        setError(errorText(tagsRes.reason));
+      }
+
+      if (filterRes.status === "fulfilled") {
+        if (!receivedLiveFilter) setFilter(filterRes.value);
+      } else if (tagsRes.status === "fulfilled") {
+        setError(errorText(filterRes.reason));
+      }
+
+      setLoaded(true);
+    };
+    void subscribeAndLoad();
+
+    const onFocus = () => {
+      if (!disposed) void loadTags();
+    };
+    window.addEventListener("focus", onFocus);
+
     return () => {
       disposed = true;
+      window.removeEventListener("focus", onFocus);
       subs.forEach((p) => p.then((off) => off()).catch(() => {}));
     };
   }, [loadTags]);
@@ -91,12 +123,12 @@ export default function TagPanel({ themeVersion }: { themeVersion: number }) {
         e.preventDefault();
         if (editingId !== null) setEditingId(null);
         else if (search) setSearch("");
-        else void api.tagPanelClose();
+        else closePanel();
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [editingId, search]);
+  }, [editingId, search, closePanel]);
 
   const applyFilter = async (next: TagFilter) => {
     setFilter(next);
@@ -209,7 +241,7 @@ export default function TagPanel({ themeVersion }: { themeVersion: number }) {
           className={styles.closeBtn}
           title={t("flyout.close")}
           aria-label={t("flyout.close")}
-          onClick={() => void api.tagPanelClose()}
+          onClick={closePanel}
         >
           <WindowControlIcon kind="close" />
         </button>

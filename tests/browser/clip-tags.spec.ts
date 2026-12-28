@@ -298,3 +298,109 @@ test("companion BulkPanel renders selection count, opens inline tag drawer, and 
   await expect(page.getByRole("button", { name: "Delete selected", exact: true })).toBeDisabled();
   await expect(page.getByRole("button", { name: "Select all loaded", exact: true })).toBeEnabled();
 });
+
+test("companion BulkPanel in Korean Paper Desk (and all themes) fits 276x368 with zero button clipping or label truncation", async ({ page }) => {
+  await page.setViewportSize({ width: 276, height: 368 });
+  await openApp(page, "bulkpanel", {
+    theme: "paper",
+    settings: { language: "ko", resolvedLanguage: "ko" },
+    bulkState: { active: true, count: 50, available: 50, busy: false, selectedIds: [1, 2, 3] },
+  });
+
+  await expect(page.getByRole("status")).toHaveText("50개 선택됨");
+  const allLoadedBtn = page.getByRole("button", { name: "불러온 항목 모두 선택", exact: true });
+  const clearBtn = page.getByRole("button", { name: "선택 모두 해제", exact: true });
+  const tagBtn = page.getByRole("button", { name: /선택 태그 지정/ });
+  const pinBtn = page.getByRole("button", { name: "선택 고정", exact: true });
+  const unpinBtn = page.getByRole("button", { name: "선택 고정 해제", exact: true });
+  const zipBtn = page.getByRole("button", { name: "선택 ZIP 다운로드", exact: true });
+  const deleteBtn = page.getByRole("button", { name: "선택 삭제", exact: true });
+  const doneBtn = page.getByRole("button", { name: "선택 종료", exact: true }).last();
+
+  for (const btn of [allLoadedBtn, clearBtn, tagBtn, pinBtn, unpinBtn, zipBtn, deleteBtn, doneBtn]) {
+    await expect(btn).toBeVisible();
+    await expect(btn).toBeEnabled();
+  }
+
+  const layout = await page.evaluate(() => {
+    const actions = document.querySelector<HTMLElement>("[data-bulk-actions]")!;
+    const quickButtons = [...document.querySelectorAll<HTMLButtonElement>('[data-bulk-panel] [class*="_quickRow_"] button')];
+    const deleteEl = [...document.querySelectorAll<HTMLButtonElement>("[data-bulk-actions] button")]
+      .find((b) => b.textContent?.includes("선택 삭제"))!;
+    const delRect = deleteEl.getBoundingClientRect();
+    const actRect = actions.getBoundingClientRect();
+    return {
+      actionsScrollHeight: actions.scrollHeight,
+      actionsClientHeight: actions.clientHeight,
+      deleteBottom: delRect.bottom,
+      actionsBottom: actRect.bottom,
+      viewportHeight: window.innerHeight,
+      quickOverflows: quickButtons.map((btn) => ({
+        text: btn.textContent?.trim() ?? "",
+        scrollWidth: btn.scrollWidth,
+        clientWidth: btn.clientWidth,
+      })),
+    };
+  });
+
+  expect(layout.actionsScrollHeight).toBeLessThanOrEqual(layout.actionsClientHeight + 1);
+  expect(layout.deleteBottom).toBeLessThanOrEqual(layout.actionsBottom + 1);
+  expect(layout.deleteBottom).toBeLessThanOrEqual(layout.viewportHeight);
+  expect(layout.quickOverflows).toHaveLength(2);
+  for (const btn of layout.quickOverflows) {
+    expect(btn.scrollWidth, `button "${btn.text}" must not truncate`).toBeLessThanOrEqual(btn.clientWidth + 1);
+  }
+
+  await pinBtn.click();
+  await deleteBtn.click();
+  await doneBtn.click();
+
+  const dispatched = await page.evaluate(() =>
+    (window as any).__mock.calls.filter((c: any) => c.cmd === "bulk_panel_action").map((c: any) => c.args.action),
+  );
+  expect(dispatched).toEqual(["pin", "delete", "done"]);
+
+  // Verify zero vertical clipping or horizontal truncation across the remaining themes too.
+  for (const theme of ["fluent", "neon", "aurora", "pop"] as const) {
+    await openApp(page, "bulkpanel", {
+      theme,
+      settings: { language: "ko", resolvedLanguage: "ko" },
+      bulkState: { active: true, count: 50, available: 50, busy: false, selectedIds: [1, 2, 3] },
+    });
+    await expect(page.getByRole("status")).toHaveText("50개 선택됨");
+    const check = await page.evaluate(() => {
+      const actions = document.querySelector<HTMLElement>("[data-bulk-actions]")!;
+      const quickButtons = [...document.querySelectorAll<HTMLButtonElement>('[data-bulk-panel] [class*="_quickRow_"] button')];
+      return {
+        scrollHeight: actions.scrollHeight,
+        clientHeight: actions.clientHeight,
+        quick: quickButtons.map((b) => ({ text: b.textContent?.trim(), sw: b.scrollWidth, cw: b.clientWidth })),
+      };
+    });
+    expect(check.scrollHeight, `${theme} vertical clipping`).toBeLessThanOrEqual(check.clientHeight + 1);
+    for (const q of check.quick) {
+      expect(q.sw, `${theme} "${q.text}" overflow`).toBeLessThanOrEqual(q.cw + 1);
+    }
+  }
+});
+
+test("TagPanel refreshes tags on window focus and renders a single focus border on search input", async ({ page }) => {
+  await page.setViewportSize({ width: 284, height: 440 });
+  await openApp(page, "tagpanel", {
+    theme: "paper",
+    settings: { language: "ko", resolvedLanguage: "ko" },
+    tags: [{ id: 1, name: "업무", color: "#2563eb", clipCount: 1 }],
+  });
+
+  const search = page.getByLabel("태그 검색…");
+  await search.focus();
+  const inputOutline = await search.evaluate((el) => getComputedStyle(el).outlineStyle);
+  expect(inputOutline).toBe("none");
+
+  // Mutate tags in backend state and trigger window focus to verify live sync.
+  await page.evaluate(() => {
+    (window as any).__mock.tags.push({ id: 2, name: "참고", color: "#059669", sortOrder: 1, clipCount: 0 });
+    window.dispatchEvent(new Event("focus"));
+  });
+  await expect(page.getByRole("checkbox", { name: /참고/ })).toBeVisible();
+});

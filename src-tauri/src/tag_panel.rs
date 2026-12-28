@@ -32,8 +32,8 @@ const FLIP_HYSTERESIS_LOGICAL: f64 = 24.0;
 const TAG_INITIAL: (f64, f64) = (284.0, 440.0);
 const TAG_MIN: (f64, f64) = (240.0, 200.0);
 const TAG_MAX: (f64, f64) = (440.0, 900.0);
-const BULK_INITIAL: (f64, f64) = (248.0, 320.0);
-const BULK_MIN: (f64, f64) = (220.0, 180.0);
+const BULK_INITIAL: (f64, f64) = (276.0, 368.0);
+const BULK_MIN: (f64, f64) = (260.0, 260.0);
 const BULK_MAX: (f64, f64) = (360.0, 640.0);
 const WATCH_EVERY: Duration = Duration::from_millis(120);
 const FRONT_GRACE: Duration = Duration::from_millis(1500);
@@ -762,5 +762,33 @@ mod tests {
         let (kept_l, side_kept) = place_with_side(flyout_mid, (284, 440), AREA, 8, Some(Side::Left), 24);
         assert_eq!(kept_l, Rect { x: 808, y: 120, w: 284, h: 440 });
         assert_eq!(side_kept, Side::Left);
+    }
+
+    #[test]
+    fn companion_windows_are_granted_default_capabilities() {
+        let cap: serde_json::Value =
+            serde_json::from_str(include_str!("../capabilities/default.json"))
+                .expect("valid default capability JSON");
+        let windows: Vec<&str> = cap["windows"]
+            .as_array()
+            .expect("windows array")
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        for required in [
+            "flyout",
+            LABEL,
+            BULK_LABEL,
+            "library",
+            "settings",
+            "welcome",
+            "note-*",
+            "notepanel-*",
+        ] {
+            assert!(
+                windows.contains(&required),
+                "capabilities/default.json is missing window '{required}'"
+            );
+        }
     }
 }
