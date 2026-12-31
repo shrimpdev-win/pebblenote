@@ -102,6 +102,12 @@ pub fn get_or<T: DeserializeOwned>(conn: &Connection, key: &str, default: T) -> 
     Ok(get(conn, key)?.unwrap_or(default))
 }
 
+/// Zoom that every window applies for the text size setting (src/lib/theme.ts), relative to
+/// the size the layouts are designed for.
+pub fn text_zoom(conn: &Connection) -> AppResult<f64> {
+    Ok(f64::from(get_or(conn, FONT_SIZE, DEFAULT_FONT_SIZE)?) / f64::from(DEFAULT_FONT_SIZE))
+}
+
 pub fn set<T: Serialize>(conn: &Connection, key: &str, value: &T) -> AppResult<()> {
     conn.execute(
         "INSERT INTO settings (key, value) VALUES (?1, ?2)

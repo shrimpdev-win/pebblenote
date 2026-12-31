@@ -138,6 +138,40 @@ test("exact Ctrl+C, Ctrl+P and Ctrl+M retain their selected-image actions", asyn
   });
 });
 
+test("PageDown, PageUp, End and Home move the current card; Home and End keep the search caret", async ({ page }) => {
+  await page.setViewportSize({ width: 396, height: 616 });
+  await openApp(page, "flyout", { clips: Array.from({ length: 30 }, (_, index) => ({ id: index + 1, preview: `Clip ${index + 1}` })) });
+  const list = page.getByRole("listbox");
+  const current = (id: string) => expect(list).toHaveAttribute("aria-activedescendant", id);
+  await expect(page.getByRole("option")).toHaveCount(30);
+  // One page ends on the first card that did not fit, scrolled into view.
+  const firstBelow = await list.evaluate((element) => {
+    const bottom = element.getBoundingClientRect().bottom;
+    return [...element.querySelectorAll('[role="option"]')].find((card) => card.getBoundingClientRect().bottom > bottom)!.id;
+  });
+  await page.keyboard.press("PageDown");
+  await current(firstBelow);
+  await expect(page.locator(`#${firstBelow}`)).toBeInViewport({ ratio: 1 });
+  await page.keyboard.press("PageUp");
+  await current("clip-1");
+  await page.keyboard.press("End");
+  await current("clip-30");
+  // Scroll offsets are whole pixels, so the last card can miss a fraction of one.
+  await expect(page.locator("#clip-30")).toBeInViewport({ ratio: 0.99 });
+  await page.keyboard.press("Home");
+  await current("clip-1");
+
+  const search = page.getByRole("combobox");
+  await search.fill("Clip");
+  await expect(list).toHaveAttribute("aria-busy", "false");
+  const caret = () => search.evaluate((input: HTMLInputElement) => input.selectionStart);
+  await page.keyboard.press("Home");
+  expect(await caret()).toBe(0);
+  await page.keyboard.press("End");
+  expect(await caret()).toBe(4);
+  await current("clip-1");
+});
+
 test("Enter, Shift+Enter, Space preview and Escape retain their documented behavior", async ({ page }) => {
   await openPinnedImageHistory(page);
   expect(await dispatchKey(page, { key: "Enter", code: "Enter" })).toBe(true);

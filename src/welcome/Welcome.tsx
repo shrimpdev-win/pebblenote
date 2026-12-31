@@ -1,12 +1,13 @@
 import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { useEffect, useRef, useState } from "react";
-import appIcon from "../assets/app-icon.png";
-import { t, useT, type Key } from "../i18n";
+import { useT, type Key } from "../i18n";
+import { Icon } from "../lib/Icon";
 import { api, settingsApi, type ShortcutAction } from "../lib/api";
 import { errorText } from "../lib/errors";
 import { shortcutConflict } from "../lib/shortcutConflicts";
 import { acceleratorLabels } from "../lib/shortcutLabels";
+import { DeskScene } from "./DeskScene";
 import styles from "./Welcome.module.css";
 
 const ACTIONS: { action: ShortcutAction; label: Key }[] = [
@@ -20,7 +21,7 @@ const ACTIONS: { action: ShortcutAction; label: Key }[] = [
  * "Start" is pressed; "Later" closes the window and it comes back on the next launch.
  */
 export default function Welcome() {
-  useT();
+  const t = useT();
   const [shortcuts, setShortcuts] = useState<Partial<Record<ShortcutAction, string>>>({});
   const [autostart, setAutostart] = useState(true);
   const [busy, setBusy] = useState(false);
@@ -71,24 +72,16 @@ export default function Welcome() {
           content; the autostart choice and Start/Later stay in view in the footer. */}
       <div className={styles.content}>
       <header className={styles.head}>
-        <img src={appIcon} alt="" width={48} height={48} draggable={false} />
-        <div>
-          <h1>{t("welcome.title")}</h1>
-          <p>{t("welcome.intro")}</p>
-        </div>
+        <h1>{t("welcome.title")}</h1>
+        <p>{t("welcome.intro")} {t("welcome.tray.hidden")}</p>
       </header>
-
-      <section className={styles.card} aria-labelledby="welcome-history">
-        <h2 id="welcome-history">{t("welcome.history.title")}</h2>
-        <ul>
-          <li>{t("welcome.history.local")}</li>
-          <li>{t("welcome.history.private")}</li>
-          <li>{t("welcome.history.retention")}</li>
-        </ul>
-      </section>
-
-      <section className={styles.card} aria-labelledby="welcome-shortcuts">
-        <h2 id="welcome-shortcuts">{t("welcome.shortcuts.title")}</h2>
+      <DeskScene />
+      <div className={styles.columns}>
+      <section aria-labelledby="welcome-shortcuts">
+        <div className={styles.sectionHead}>
+          <h2 id="welcome-shortcuts">{t("welcome.shortcuts.title")}</h2>
+          <button type="button" className={styles.link} disabled={busy} onClick={changeShortcuts}>{t("welcome.shortcuts.change")}</button>
+        </div>
         <dl className={styles.shortcuts}>
           {ACTIONS.map(({ action, label }) => {
             const accelerator = shortcuts[action];
@@ -100,24 +93,25 @@ export default function Welcome() {
                     ? "…"
                     : accelerator.trim()
                       ? acceleratorLabels(accelerator).map((key, index) => <kbd key={`${key}-${index}`}>{key}</kbd>)
-                      : <span style={{ color: "var(--sub)", fontSize: "12px" }}>{t("settings.shortcutUnset")}</span>}
+                      : <span className={styles.unset}>{t("settings.shortcutUnset")}</span>}
                 </dt>
-                <dd>
-                  {t(label)}
-                  {conflict && <small className={styles.conflict}>⚠ {t(conflict)}</small>}
-                </dd>
+                <dd>{t(label)}</dd>
+                {conflict && <dd className={styles.conflict}><Icon name="warning" size={14} />{t(conflict)}</dd>}
               </div>
             );
           })}
         </dl>
-        <button type="button" className={styles.link} disabled={busy} onClick={changeShortcuts}>{t("welcome.shortcuts.change")}</button>
+        <p>{t("welcome.shortcuts.try")}</p>
       </section>
-
-      <section className={styles.card} aria-labelledby="welcome-tray">
-        <h2 id="welcome-tray">{t("welcome.tray.title")}</h2>
-        <p>{t("welcome.tray.body")}</p>
+      <section className={styles.history} aria-labelledby="welcome-history">
+        <h2 id="welcome-history">{t("welcome.history.title")}</h2>
+        <ul>
+          <li>{t("welcome.history.local")}</li>
+          <li>{t("welcome.history.private")}</li>
+          <li>{t("welcome.history.retention")}</li>
+        </ul>
       </section>
-
+      </div>
       </div>
 
       <footer className={styles.actions}>
@@ -127,7 +121,7 @@ export default function Welcome() {
           {t("welcome.autostart")}
         </label>
         <div className={styles.buttons}>
-          <button type="button" onClick={() => void perform(() => getCurrentWindow().close())} disabled={busy}>{t("welcome.later")}</button>
+          <button type="button" title={t("welcome.laterHint")} onClick={() => void perform(() => getCurrentWindow().close())} disabled={busy}>{t("welcome.later")}</button>
           <button type="button" className={styles.primary} onClick={() => void perform(() => invoke("onboarding_finish", { autostart }))} disabled={busy}>{t("welcome.start")}</button>
         </div>
       </footer>

@@ -16,19 +16,27 @@
   border-right: 1px solid var(--line);
 }
 .side button {
+  /* Icon and label form two columns, the same in every row. */
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 8px;
+  min-height: 34px;
   text-align: left;
   font: inherit;
-  padding: 8px 10px;
-  border: 0;
+  padding: 6px 10px;
+  border: 1px solid transparent;
   border-radius: var(--radius-btn);
   background: transparent;
   color: var(--text);
   cursor: pointer;
 }
 .side button:hover { background: var(--hover); }
-/* Anchor the translucent highlight to a readable surface over window gradients. */
-.side button.on { background: linear-gradient(var(--accent-soft), var(--accent-soft)), var(--panel-solid); color: var(--accent); font-weight: 600; }
-.side button.primary { background: var(--accent); color: var(--on-accent); font-weight: 600; text-align: center; margin-bottom: 12px; }
+/* Anchor the translucent highlight to a readable surface over window gradients. The outline and
+   the weight mark the current list without relying on colour. */
+.side button.on { background: linear-gradient(var(--accent-soft), var(--accent-soft)), var(--panel-solid); border-color: var(--accent); color: var(--accent); font-weight: 600; }
+.side button [data-icon="trash"] { color: var(--danger-text); }
+.side button.primary { justify-content: center; background: var(--accent); color: var(--on-accent); font-weight: 600; margin-bottom: 12px; }
 .side button.primary:hover { filter: brightness(1.08); background: var(--accent); }
 .side .settings { margin-top: auto; }
 .hint { font-size: 11px; color: var(--sub); padding: 6px 10px; line-height: 1.5; }
@@ -41,8 +49,8 @@
   height: 34px;
   border-radius: var(--radius-btn);
   background: var(--input-bg);
-  border: 1px solid var(--line);
-  border-bottom: 2px solid var(--accent);
+  border: 1px solid var(--line-strong);
+  border-bottom-width: 2px;
   display: flex;
   align-items: center;
   padding: 0 10px;
@@ -53,24 +61,25 @@
 .search input::placeholder { color: var(--sub); opacity: 1; }
 /* The whole box shows focus, not a second ring around the bare input inside it. */
 .root .search input:focus-visible { outline: none; }
-.search:focus-within { border-color: var(--accent); }
+.search:focus-within { border-bottom-color: var(--accent); }
 .head select {
   min-width: 0;
   max-width: 100%;
   min-height: 34px;
   font: inherit;
   color: var(--text);
-  background: var(--input-bg);
   border: 1px solid var(--line-strong);
   border-radius: var(--radius-btn);
-  padding: 0 10px;
+  appearance: none;
+  background: var(--input-bg) var(--select-arrow) no-repeat right 8px center;
+  padding: 0 28px 0 10px;
 }
 
 .error {
   margin: 0 20px 10px;
   padding: 8px 12px;
   border-radius: var(--radius-btn);
-  background: linear-gradient(rgba(217, 48, 37, 0.12), rgba(217, 48, 37, 0.12)), var(--panel-solid);
+  background: color-mix(in srgb, var(--danger-text) 10%, var(--panel-solid));
   color: var(--danger-text);
   font-size: 12px;
   display: flex;
@@ -81,23 +90,31 @@
 }
 .error span { flex: 1; min-width: 0; }
 .error button { flex: none; font: inherit; color: inherit; background: transparent; border: 1px solid currentColor; border-radius: var(--radius-btn); padding: 3px 8px; cursor: pointer; }
-.error button:hover { background: rgba(217, 48, 37, 0.06); }
+/* No hover fill: a lighter surface takes the red text below 4.5:1 on dark looks. */
+.error button:hover { text-decoration: underline; }
 .empty { margin: 32px 20px; color: var(--sub); overflow-wrap: anywhere; }
 .empty p { margin: 0; }
-.emptyAction, .moreButton { margin-top: 10px; border: 1px solid var(--line-strong); background: var(--input-bg); color: var(--text); border-radius: var(--radius-btn); font: inherit; font-size: 12px; padding: 5px 10px; cursor: pointer; }
+.firstRun { margin: auto; padding: 16px 20px; display: flex; flex-direction: column; align-items: center; gap: 12px; text-align: center; color: var(--sub); }
+.firstRun svg:first-child { color: var(--text); }
+.emptyAction, .moreButton { display: inline-flex; align-items: center; gap: 6px; min-height: 28px; margin-top: 10px; border: 1px solid var(--line-strong); background: var(--input-bg); color: var(--text); border-radius: var(--radius-btn); font: inherit; font-size: 12px; padding: 4px 10px; cursor: pointer; }
+.firstRun .emptyAction { margin-top: 0; }
 .emptyAction:hover, .moreButton:hover { background: linear-gradient(var(--hover), var(--hover)), var(--input-bg); }
 .moreButton:disabled { opacity: 0.5; cursor: default; }
 .status { flex: none; padding: 6px 20px 10px; font-size: 12px; color: var(--sub); }
+/* What just happened, along the bottom: above the cards it would push them away from the pointer. */
+.notice { order: 1; flex: none; position: sticky; bottom: 0; z-index: 2; padding: 8px 20px; border-top: 1px solid var(--line); background: linear-gradient(var(--panel-solid), var(--panel-solid)), var(--input-bg); font-size: 12px; color: var(--text); }
 
 .grid {
   flex: 1;
   min-height: 0;
   min-width: 0;
   overflow-y: auto;
-  padding: 4px 20px 20px;
+  /* Room for the rings of selected and focused cards, which sit outside the card. */
+  padding: 8px 20px 20px;
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(min(200px, 100%), 1fr));
-  grid-auto-rows: 180px;
+  grid-template-columns: repeat(auto-fill, minmax(min(160px, 100%), 1fr));
+  /* Never taller than the list itself, so one card fits a short window. */
+  grid-auto-rows: min(180px, 100%);
   gap: 14px;
 }
 
@@ -108,15 +125,22 @@
   flex-direction: column;
   border-radius: var(--radius-card);
   border-top: 8px solid;
-  outline: calc(var(--border-w) - 1px) solid var(--line);
+  /* At least a hairline, so a gray note does not melt into the window. */
+  outline: max(1px, calc(var(--border-w) - 1px)) solid var(--line);
   padding: 10px 14px 10px;
   color: var(--note-text);
   font-family: var(--font-note);
   box-shadow: var(--shadow-card), 0 2px 8px rgba(0, 0, 0, 0.1);
   overflow: hidden;
   cursor: default;
+  /* Room for the focus ring when a key scrolls a card into view. */
+  scroll-margin-block: 8px;
 }
-.card h3 { font-size: 14px; font-weight: 600; margin-bottom: 4px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.card h3 { display: flex; flex: none; align-items: center; gap: 6px; min-width: 0; font-size: 15px; font-weight: 600; line-height: 20px; margin-bottom: 4px; white-space: nowrap; }
+.card h3 span { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+/* A note without a title shows its first line, on up to two lines. */
+.card h3.derived { white-space: normal; }
+.card h3.derived span { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow-wrap: anywhere; }
 .untitled { color: var(--note-muted); font-weight: 400; }
 .card p {
   /* A flexible height can cut through the last line when thumbnails use the space. */
@@ -126,14 +150,21 @@
   max-height: 7.75em;
   opacity: var(--note-preview-opacity, 0.8);
   white-space: pre-line;
+  overflow-wrap: anywhere;
   overflow: hidden;
   display: -webkit-box;
   -webkit-line-clamp: 5;
   -webkit-box-orient: vertical;
 }
 .thumbs + p { -webkit-line-clamp: 2; max-height: 3.1em; }
-.card footer { position: relative; display: flex; flex: none; justify-content: space-between; align-items: center; font-size: 11px; color: var(--note-muted); margin-top: auto; padding-top: 6px; }
-.badge, .badgeOn { padding: 1px 7px; border-radius: 999px; background: rgba(0, 0, 0, 0.08); color: var(--note-badge-text, var(--note-muted)); }
+/* A two-line heading takes one preview line with it. */
+.derived + p { -webkit-line-clamp: 4; max-height: 6.2em; }
+.derived + .thumbs + p { -webkit-line-clamp: 1; max-height: 1.55em; }
+.card footer { position: relative; display: flex; flex: none; justify-content: space-between; align-items: center; gap: 6px; white-space: nowrap; font-size: 11px; color: var(--note-muted); margin-top: auto; padding-top: 6px; }
+/* On a narrow card the state badge shortens; the date stays whole. */
+.card footer > span:first-child { flex: none; }
+.badge span, .badgeOn span { overflow: hidden; text-overflow: ellipsis; }
+.badge, .badgeOn { min-width: 0; display: inline-flex; align-items: center; gap: 4px; padding: 1px 7px; border-radius: 999px; background: rgba(0, 0, 0, 0.08); color: var(--note-badge-text, var(--note-muted)); }
 .badgeOn { background: rgba(43, 108, 255, 0.16); color: var(--note-badge-on-text, var(--note-text)); }
 
 /* Hover actions float just above the footer so the date and badge stay readable (PRD-0.2 D-15). */
@@ -146,72 +177,103 @@
   right: -14px;
   bottom: 100%;
   display: none;
-  gap: 6px;
+  gap: 4px;
   flex-wrap: wrap;
   justify-content: flex-end;
-  padding: 8px 10px;
+  /* 6px sides: the four buttons of a desktop note still fit the narrowest card in every language. */
+  padding: 8px 6px;
   /* Fade into the card's own paper so dark (Neon) and custom colours do not get a white band. */
   background: linear-gradient(transparent, var(--note-bg, #fff) 40%);
 }
 .card.selectable { user-select: none; }
 .card.selectable h3 { padding-left: 28px; }
-.card.checked { outline: 3px solid var(--accent); outline-offset: -3px; }
 .selectionCheck { position: absolute; left: 12px; top: 8px; width: 24px; height: 24px; display: grid; place-items: center; }
-.selectionCheck input { width: 18px; height: 18px; accent-color: var(--accent); cursor: pointer; }
-.card:hover .actions, .card:focus-within .actions { display: flex; }
-.card:focus-visible, .actions button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-.moreButton { flex: none; display: block; margin: 8px auto 16px; padding: 6px 18px; }
+/* Drawn in the note's own ink, so it reads on every paper colour and in every look. */
+.selectionCheck input { grid-area: 1 / 1; appearance: none; width: 18px; height: 18px; border: 2px solid var(--note-text); border-radius: var(--radius-sm); background: var(--note-bg); cursor: pointer; }
+.selectionCheck input:checked { background: var(--note-text); }
+.selectionCheck svg { grid-area: 1 / 1; position: relative; color: var(--note-bg); stroke-width: 3; visibility: hidden; }
+.selectionCheck input:checked + svg { visibility: visible; }
+.card:hover .actions, .card:focus-within .actions, .card.purging .actions { display: flex; }
+/* Selected: a ring thicker than any card edge, on top of the ticked box. */
+.card.checked { outline: calc(var(--border-w) + 2px) solid var(--accent); outline-offset: 0; }
+.card:focus-visible { outline: calc(var(--border-w) + 1px) solid var(--accent); outline-offset: 2px; }
+.card.checked:focus-visible { outline-width: calc(var(--border-w) + 2px); }
+.moreButton { flex: none; align-self: center; margin: 8px auto 16px; padding: 6px 18px; }
+/* Theme surfaces on every paper colour; the solid input colour underneath keeps them opaque with Mica. */
 .actions button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 30px;
+  min-height: 28px;
   font: inherit;
   font-size: 12px;
-  padding: 4px 10px;
-  border: 1px solid rgba(0, 0, 0, 0.15);
+  padding: 4px 6px;
+  border: 1px solid var(--line-strong);
   border-radius: var(--radius-btn);
-  background: #fff;
-  color: #1b1b1f;
+  background: linear-gradient(var(--panel-solid), var(--panel-solid)), var(--input-bg);
+  color: var(--text);
   cursor: pointer;
 }
-.actions button:hover { background: #f1f1f4; }
+.actions button:hover { background: linear-gradient(var(--hover), var(--hover)), linear-gradient(var(--panel-solid), var(--panel-solid)), var(--input-bg); }
 .actions button:disabled { opacity: 0.5; cursor: default; }
-.actions .danger { background: #d93025; border-color: #d93025; color: #fff; }
-.actions .danger:hover { background: #b9261c; }
+.actions .iconAction { min-width: 26px; padding-inline: 4px; }
+.actions .danger, .actions [data-icon="trash"] { color: var(--danger-text); }
+/* The dialog is fixed to the window; its host only filters clicks and takes no room. */
+.dialogHost { display: contents; }
 
 .derived { font-weight: 500; opacity: var(--note-preview-opacity, 0.85); }
 .rename {
+  flex: none;
   font: inherit;
-  font-size: 14px;
+  font-size: 15px;
   font-weight: 600;
-  margin-bottom: 4px;
-  padding: 2px 6px;
+  /* The room of a one-line heading, so a titled card does not reflow. */
+  height: 24px;
+  margin: -2px 0 2px;
+  padding: 0 6px;
   border: 1px solid var(--accent);
-  border-radius: 4px;
-  background: #fff;
-  color: #1b1b1f;
-  outline: 0;
+  border-radius: var(--radius-btn);
+  background: var(--input-bg);
+  color: var(--text);
 }
+/* The focus ring sits on the border: one ring, clear of the preview under it. */
+.root .rename:focus-visible { outline-offset: -1px; }
 .thumbs { display: flex; gap: 4px; margin-bottom: 6px; flex: none; }
-.thumbs img { height: 56px; max-width: 33%; object-fit: cover; border-radius: 4px; background: #fff; }
+.thumbs img { height: 56px; max-width: 33%; object-fit: cover; border-radius: var(--radius-sm); background: #fff; }
 .root button:focus-visible, .root select:focus-visible, .root input:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
 }
+/* Inside a card the ring takes the note's ink: the accent can vanish on paper (white in Aurora). */
+.root .card button:focus-visible, .root .card input:focus-visible { outline-color: var(--note-text); }
 @container (max-width: 560px) {
-  .root { flex-direction: column; }
+  /* One scroll for the whole window: the list never scrolls inside it. */
+  .root { flex-direction: column; overflow-y: auto; }
+  /* A card moved to by key stops above the notice. */
+  .root:has(.notice) { scroll-padding-bottom: 60px; }
+  .main { flex: 1 0 auto; }
+  .notice { margin-top: auto; }
+  .search { flex-basis: 100px; }
   .side {
     display: grid;
+    flex: none;
     grid-template-columns: repeat(3, minmax(0, 1fr));
     width: 100%;
-    max-height: 42%;
-    min-height: 0;
-    overflow-y: auto;
     padding: 6px;
     border-right: 0;
     border-bottom: 1px solid var(--line);
   }
-  .side button { padding: 6px; overflow-wrap: anywhere; }
+  .side button { min-width: 0; min-height: 30px; padding: 4px 6px; gap: 6px; overflow-wrap: anywhere; }
   .side button.primary { margin-bottom: 0; }
   .side .settings { margin-top: 0; }
-  .hint { grid-column: 1 / -1; padding: 4px; }
+  /* After Settings, so the trash note does not split the buttons. */
+  .hint { order: 1; grid-column: 1 / -1; padding: 0 4px; }
   .head { padding: 10px 12px; }
-  .grid { padding: 4px 12px 12px; }
+  .root .selectionBar, .status { padding-inline: 12px; }
+  /* The list scrolls under them, so the actions for the picked notes and a failure stay in view. */
+  .root .selecting { position: sticky; top: 0; z-index: 2; padding-top: 8px; border-bottom: 1px solid var(--line); background: linear-gradient(var(--panel-solid), var(--panel-solid)), var(--input-bg); }
+  .root:has(.selecting) { scroll-padding-top: 84px; }
+  .error { order: 1; position: sticky; bottom: 8px; z-index: 2; margin-inline: 12px; }
+  .grid { flex: none; overflow: visible; grid-auto-rows: 180px; padding: 8px 12px 12px; }
 }

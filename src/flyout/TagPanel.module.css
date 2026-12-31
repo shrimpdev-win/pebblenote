@@ -1,5 +1,8 @@
-/* Frameless companion tag popup beside the clipboard flyout (Design Variant 1B / #2). */
+/* Frameless companion tag popup beside the clipboard flyout (Design Variant 1B / #2).
+   Header, row and footer metrics match BulkPanel.module.css. */
 .panel {
+  /* Outlines that alone identify a control (check box, text field) need 3:1. */
+  --control-line: color-mix(in srgb, var(--sub) 80%, var(--panel-solid));
   height: 100%;
   display: flex;
   flex-direction: column;
@@ -23,7 +26,8 @@
   display: flex;
   align-items: center;
   gap: 6px;
-  padding: 10px 10px 8px;
+  height: 44px;
+  padding: 0 8px;
   border-bottom: 1px solid var(--line);
 }
 
@@ -33,7 +37,7 @@
   height: 30px;
   border-radius: var(--radius-btn);
   background: var(--input-bg);
-  border: 1px solid var(--line-strong);
+  border: 1px solid var(--control-line);
   display: flex;
   align-items: center;
   padding: 0 8px;
@@ -46,8 +50,8 @@
   box-shadow: 0 0 0 1px var(--accent);
 }
 
-.panel .searchBox input:focus-visible,
-.panel .editRow input:focus-visible {
+/* The box around the search input carries its focus ring. */
+.panel .searchBox input:focus-visible {
   outline: none;
 }
 
@@ -62,15 +66,16 @@
   color: var(--text);
 }
 
-.searchBox input::placeholder {
+.searchBox input::placeholder,
+.foot input::placeholder {
   color: var(--sub);
   opacity: 1;
 }
 
-.closeBtn {
+.closeBtn,
+.editTrigger,
+.colorCycle {
   flex: none;
-  width: 26px;
-  height: 26px;
   border: 0;
   border-radius: var(--radius-btn);
   background: transparent;
@@ -81,96 +86,79 @@
   cursor: pointer;
 }
 
-.closeBtn:hover {
+.closeBtn {
+  width: 28px;
+  height: 28px;
+}
+
+.closeBtn:hover,
+.editTrigger:hover,
+.colorCycle:hover {
   background: var(--hover);
   color: var(--text);
+}
+
+.closeBtn:active,
+.editTrigger:active,
+.colorCycle:active {
+  background: var(--accent-soft);
 }
 
 .subBar {
   flex: none;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  justify-content: space-between;
-  gap: 6px;
-  padding: 6px 10px;
+  justify-content: flex-end;
+  gap: 4px;
+  padding: 6px 8px;
   border-bottom: 1px solid var(--line);
-  background: var(--hover);
-  font-size: 11px;
 }
 
-.switchBtn {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  border: 0;
-  background: transparent;
-  font: inherit;
-  font-size: 11px;
-  color: var(--sub);
-  padding: 3px 4px;
+/* "Show all" moves to a second line before the label is cut off. */
+.subBar .row {
+  flex: 1 0 auto;
+  max-width: 100%;
+}
+
+.clearBtn,
+.editBtn,
+.quickCreate,
+.foot button {
+  border: 1px solid var(--line-strong);
   border-radius: var(--radius-btn);
+  background: var(--input-bg);
+  color: var(--text);
+  font: inherit;
+  font-weight: 600;
   cursor: pointer;
 }
 
-.switchBtn:hover {
-  background: var(--hover);
-  color: var(--text);
+.clearBtn:hover:not(:disabled),
+.editBtn:hover:not(:disabled),
+.quickCreate:hover:not(:disabled) {
+  background: linear-gradient(var(--hover), var(--hover)), var(--input-bg);
 }
 
-.switchTrack {
-  flex: none;
-  display: inline-flex;
-  align-items: center;
-  width: 28px;
-  height: 16px;
-  padding: 2px;
-  border: 1px solid var(--line-strong);
-  border-radius: 16px;
-  background: var(--input-bg);
+.clearBtn:active:not(:disabled),
+.editBtn:active:not(:disabled),
+.quickCreate:active:not(:disabled) {
+  background: var(--accent-soft);
 }
 
-.switchTrack > span {
-  width: 10px;
-  height: 10px;
-  border-radius: 50%;
-  background: var(--sub);
-}
-
-.switchOn {
-  color: var(--accent);
-  font-weight: 600;
-}
-
-.switchOn .switchTrack {
-  justify-content: flex-end;
-  border-color: var(--accent);
-  background: var(--accent);
-}
-
-.switchOn .switchTrack > span {
-  background: var(--on-accent);
+.clearBtn:disabled,
+.editBtn:disabled,
+.quickCreate:disabled,
+.foot button:disabled {
+  opacity: 0.45;
+  cursor: default;
 }
 
 .clearBtn {
-  border: 0;
-  background: transparent;
-  color: var(--accent);
-  font: inherit;
+  flex: none;
+  min-height: 26px;
+  padding: 0 8px;
   font-size: 11px;
-  font-weight: 600;
-  padding: 2px 5px;
-  border-radius: 4px;
-  cursor: pointer;
-}
-
-.clearBtn:hover:not(:disabled) {
-  background: var(--hover);
-}
-
-.clearBtn:disabled {
-  color: var(--sub);
-  opacity: 0.45;
-  cursor: default;
 }
 
 .list {
@@ -184,57 +172,61 @@
 }
 
 .row {
+  flex: none;
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 4px;
   min-height: 32px;
-  padding: 5px 8px;
-  border-radius: 7px;
+  padding: 0 3px 0 7px;
   border: 1px solid transparent;
-  background: transparent;
-  cursor: pointer;
+  border-radius: var(--radius-btn);
 }
 
 .row:hover {
   background: var(--hover);
 }
 
-.rowOn {
+.rowOn,
+.rowOn:hover {
   background: var(--accent-soft);
   border-color: var(--line-strong);
 }
 
-.rowDim {
-  opacity: 0.48;
+/* "Untagged only" is on: the tag rows are out of play but stay clickable. */
+.rowDim .name {
+  color: var(--sub);
 }
 
 .rowCheckBtn {
   flex: 1;
   min-width: 0;
+  align-self: stretch;
   display: flex;
   align-items: center;
   gap: 8px;
   border: 0;
+  border-radius: var(--radius-btn);
   background: transparent;
   color: inherit;
   font: inherit;
   text-align: left;
-  padding: 0;
   cursor: pointer;
 }
 
 .checkbox {
   flex: none;
-  width: 15px;
-  height: 15px;
-  border-radius: 4px;
-  border: 1.5px solid var(--line-strong);
+  width: 16px;
+  height: 16px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--control-line);
   background: var(--input-bg);
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  font-size: 10px;
-  font-weight: 700;
+}
+
+.checkbox svg {
+  stroke-width: 3;
 }
 
 .checkboxOn {
@@ -243,11 +235,18 @@
   color: var(--on-accent);
 }
 
-.dot {
+/* "Untagged only" has no colour; the gap keeps its name in the tag name column. */
+.dot,
+.dotGap {
   flex: none;
-  width: 9px;
-  height: 9px;
+  width: 8px;
+  height: 8px;
+}
+
+.dot {
   border-radius: 50%;
+  /* Some tag colours nearly vanish on dark panels; the ring keeps the dot's edge. */
+  box-shadow: var(--dot-ring);
 }
 
 .name {
@@ -256,8 +255,6 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  font-size: 12.5px;
-  font-weight: 500;
 }
 
 .count {
@@ -267,163 +264,156 @@
   font-variant-numeric: tabular-nums;
 }
 
-.editTrigger {
-  flex: none;
-  width: 22px;
-  height: 22px;
-  border: 0;
-  border-radius: 5px;
-  background: transparent;
-  color: var(--sub);
-  font: inherit;
-  cursor: pointer;
-  opacity: 0.55;
-}
-
-.row:hover .editTrigger,
-.editTrigger:focus-visible {
-  opacity: 1;
-}
-
-.editTrigger:hover {
-  background: var(--input-bg);
+/* The soft accent behind a checked row is too strong for --sub in some themes. */
+.rowOn .count {
   color: var(--text);
+}
+
+.editTrigger {
+  width: 24px;
+  height: 24px;
 }
 
 .editRow {
+  flex: none;
   display: flex;
-  align-items: center;
-  gap: 5px;
-  padding: 5px 6px;
-  border-radius: 7px;
-  border: 1px solid var(--accent);
-  background: var(--input-bg);
+  flex-direction: column;
+  gap: 4px;
+  padding: 4px 3px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-btn);
 }
 
-.editRow input {
-  flex: 1;
-  min-width: 0;
-  border: 0;
-  outline: 0;
-  background: transparent;
-  color: var(--text);
-  font: inherit;
-  font-size: 12px;
+.editFields {
+  display: flex;
+  align-items: center;
+  gap: 4px;
 }
 
 .colorCycle {
-  flex: none;
-  width: 16px;
-  height: 16px;
+  width: 24px;
+  height: 28px;
+}
+
+.colorCycle > span {
+  width: 14px;
+  height: 14px;
   border-radius: 50%;
-  border: 2px solid var(--line-strong);
-  padding: 0;
-  cursor: pointer;
+  box-shadow: 0 0 0 1px var(--panel-solid), 0 0 0 2px var(--control-line);
+}
+
+.editRow input,
+.foot input {
+  flex: 1;
+  min-width: 0;
+  border: 1px solid var(--control-line);
+  border-radius: var(--radius-btn);
+  background: var(--input-bg);
+  color: var(--text);
+  font: inherit;
+}
+
+.editRow input {
+  height: 28px;
+  padding: 0 7px;
+}
+
+.editActions,
+.editDone {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+}
+
+.editDone {
+  margin-left: auto;
 }
 
 .editBtn {
-  flex: none;
-  border: 0;
-  background: transparent;
-  font: inherit;
-  font-size: 11px;
-  font-weight: 600;
-  padding: 2px 5px;
-  border-radius: 4px;
-  cursor: pointer;
-}
-
-.editBtnSave {
-  color: var(--accent);
-}
-
-.editBtnSave:hover {
-  background: var(--accent-soft);
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 26px;
+  padding: 0 8px;
+  font-size: 12px;
+  white-space: nowrap;
 }
 
 .editBtnDelete {
+  border-color: transparent;
+  background: transparent;
   color: var(--danger-text);
 }
 
-.editBtnDelete:hover {
-  background: var(--hover);
+.panel .primary,
+.panel .primary:hover:not(:disabled),
+.panel .primary:active:not(:disabled) {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: var(--on-accent);
+}
+
+.panel .primary:hover:not(:disabled) {
+  box-shadow: 0 0 0 1px var(--panel-solid), 0 0 0 2px var(--accent);
+}
+
+.panel .primary:active:not(:disabled) {
+  box-shadow: inset 0 0 0 2px var(--on-accent);
 }
 
 .empty {
-  padding: 24px 10px;
+  padding: 24px 8px;
   text-align: center;
   color: var(--sub);
   font-size: 12px;
   line-height: 1.6;
+  white-space: pre-line;
 }
 
 .quickCreate {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+  min-height: 28px;
   margin-top: 8px;
-  border: 1px solid var(--line-strong);
-  background: var(--input-bg);
-  color: var(--accent);
-  font: inherit;
+  padding: 4px 10px;
   font-size: 12px;
-  font-weight: 600;
-  padding: 5px 10px;
-  border-radius: var(--radius-btn);
-  cursor: pointer;
+  text-align: left;
 }
 
-.quickCreate:hover {
-  border-color: var(--accent);
-  background: var(--accent-soft);
+.quickCreate > span {
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .error {
   flex: none;
-  padding: 6px 10px;
+  padding: 6px 8px;
   font-size: 11px;
   color: var(--danger-text);
   border-top: 1px solid var(--line);
+  overflow-wrap: anywhere;
 }
 
 .foot {
   flex: none;
-  padding: 8px 10px 10px;
-  border-top: 1px solid var(--line);
   display: flex;
   gap: 6px;
+  padding: 8px;
+  border-top: 1px solid var(--line);
 }
 
 .foot input {
-  flex: 1;
-  min-width: 0;
   height: 30px;
   padding: 0 8px;
-  border: 1px solid var(--line-strong);
-  border-radius: var(--radius-btn);
-  background: var(--input-bg);
-  color: var(--text);
-  font: inherit;
   font-size: 12px;
-}
-
-.foot input:focus {
-  border-color: var(--accent);
-  outline: none;
 }
 
 .foot button {
   flex: none;
   height: 30px;
-  padding: 0 10px;
-  border: 0;
-  border-radius: var(--radius-btn);
-  background: var(--accent);
-  color: var(--on-accent);
-  font: inherit;
+  padding: 0 12px;
   font-size: 12px;
-  font-weight: 600;
-  cursor: pointer;
-}
-
-.foot button:disabled {
-  opacity: 0.55;
-  cursor: default;
 }

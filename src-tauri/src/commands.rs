@@ -1567,6 +1567,8 @@ pub fn data_backup_status(state: State<'_, AppState>) -> AppResult<crate::backup
 #[tauri::command]
 pub async fn data_restore(app: AppHandle, state: State<'_, AppState>, name: Option<String>) -> AppResult<bool> {
     use tauri_plugin_dialog::DialogExt;
+    // The settings window has already asked about a backup from its list.
+    let from_file = name.is_none();
     let source = match name {
         Some(n) => {
             if n.contains(['/', '\\', ':']) || !n.ends_with(".db") {
@@ -1588,8 +1590,17 @@ pub async fn data_restore(app: AppHandle, state: State<'_, AppState>, name: Opti
     let candidate = preview_dir.path().join(crate::housekeeping::RESTORE_PREVIEW_DB);
     crate::backup::snapshot_validated(&source, &candidate, crate::db::migrations::latest_version())?;
     let missing = crate::backup::missing_images(&candidate, &state.paths)?;
-    if missing > 0 && !app.dialog().message(tf("dlg.restoreMissing", &[("n", &missing)]))
-        .title(t("app.name")).buttons(tauri_plugin_dialog::MessageDialogButtons::OkCancel).blocking_show() {
+    let question = if missing > 0 {
+        Some(tf("dlg.restoreMissing", &[("n", &missing)]))
+    } else if from_file {
+        Some(tf("dlg.restoreFile", &[("name", &source.file_name().unwrap_or_default().to_string_lossy())]))
+    } else {
+        None
+    };
+    if let Some(question) = question
+        && !app.dialog().message(question)
+            .title(t("app.name")).buttons(tauri_plugin_dialog::MessageDialogButtons::OkCancel).blocking_show()
+    {
         return Ok(false);
     }
     let guard = crate::lifecycle::flush_all(&app).await?;

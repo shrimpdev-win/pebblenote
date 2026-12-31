@@ -1,5 +1,8 @@
-/* Design tokens from design/01-fluent-mica.html (PRD §9). */
-:root {
+/* Design tokens from design/01-fluent-mica.html (PRD §9).
+   `data-skin-preview` gives one element the tokens of a theme that is not the active one, so
+   the theme picker (Settings) shows each theme's own colours without a second copy of them. */
+:root,
+[data-skin-preview] {
   --accent: #2058d4;
   --on-accent: #ffffff;
   --danger-text: #b42318;
@@ -23,14 +26,25 @@
   --shadow-card: none;
   --font-note: var(--font);
   --note-text: #1b1b1f;
+  /* Accent of what is drawn on the paper itself, which stays light in dark mode. */
+  --note-accent: #2058d4;
   --note-muted: #34302d;
   --note-link: #112659;
   --note-bar-border: none;
   --radius-panel: 12px;
   --radius-card: 8px;
   --radius-btn: 6px;
-  --font: "Segoe UI Variable", "Segoe UI", "Malgun Gothic", sans-serif;
-  --font-mono: "Cascadia Code", Consolas, monospace;
+  /* Small parts inside a control: check boxes, key caps, tiny buttons. */
+  --radius-sm: 4px;
+  /* One family per script (set by language below), so a word never mixes two. */
+  --font-cjk: "Malgun Gothic";
+  --font: "Segoe UI Variable", "Segoe UI", var(--font-cjk), "Malgun Gothic", sans-serif;
+  --font-mono: "Cascadia Code", Consolas, var(--font-cjk), monospace;
+  /* Edge of a tag's colour dot: the colour is the user's and may vanish on the surface behind it. */
+  --dot-ring: 0 0 0 1px color-mix(in srgb, var(--text) 55%, transparent);
+  /* Arrow of every drop-down list; the platform's own is heavier than the app's icons. The grey
+     keeps 3:1 on the light and the dark fields alike. */
+  --select-arrow: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='14' height='14' viewBox='0 0 24 24' fill='none' stroke='%23808590' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
 
   --note-yellow: #fff7d1; --note-yellow-bar: #fde98b;
   --note-blue: #e3efff;   --note-blue-bar: #b9d4ff;
@@ -41,15 +55,23 @@
   /* Informative (not error) banners: paused capture, shortcut clashes. */
   --warn-bg: rgba(255, 184, 0, 0.16);
   --warn-text: #7a4d00;
-  --toast-bg: rgba(30, 30, 34, 0.92);
+  /* Opaque: the words of a card under a message must not show through it. */
+  --toast-bg: #26262b;
   --toast-text: #ffffff;
   --toast-action: #9cc3ff;
   /* Native controls (select popups, checkboxes, number spinners) follow the theme. */
   color-scheme: light;
 }
 
+:root:lang(ja) { --font-cjk: "Yu Gothic UI", "Meiryo UI"; line-break: strict; }
+:root:lang(zh-CN) { --font-cjk: "Microsoft YaHei UI", "Microsoft YaHei"; line-break: strict; }
+:root:lang(zh-TW) { --font-cjk: "Microsoft JhengHei UI", "Microsoft JhengHei"; line-break: strict; }
+/* Korean breaks at spaces. The browser default breaks between any two syllables, inside a word. */
+:root:lang(ko) { word-break: keep-all; overflow-wrap: break-word; }
+
 /* Dark theme: explicit choice (settings) or system preference unless forced light. */
-:root[data-theme="dark"] {
+:root[data-theme="dark"],
+[data-skin-preview="fluent"][data-theme="dark"] {
   --accent: #6b9bff;
   --on-accent: #11151d;
   --danger-text: #ff9b96;
@@ -69,12 +91,13 @@
   --window-bg: #1c1c1f;
   --warn-bg: rgba(255, 184, 0, 0.14);
   --warn-text: #ffd27a;
-  --toast-bg: rgba(58, 58, 64, 0.96);
+  --toast-bg: #3a3a40;
   color-scheme: dark;
 }
 
 @media (prefers-color-scheme: dark) {
-  :root:not([data-theme="light"]) {
+  :root:not([data-theme="light"]),
+  [data-skin-preview="fluent"]:not([data-theme="light"]) {
     --accent: #6b9bff;
     --on-accent: #11151d;
     --danger-text: #ff9b96;
@@ -94,7 +117,7 @@
     --window-bg: #1c1c1f;
     --warn-bg: rgba(255, 184, 0, 0.14);
     --warn-text: #ffd27a;
-    --toast-bg: rgba(58, 58, 64, 0.96);
+    --toast-bg: #3a3a40;
     color-scheme: dark;
   }
 }
@@ -127,8 +150,9 @@ body { font-family: var(--font); color: var(--text); font-size: 13px; background
 ::-webkit-scrollbar-track { background: transparent; }
 ::-webkit-scrollbar-button { display: none; height: 0; width: 0; }
 ::-webkit-scrollbar-thumb {
-  background: var(--line-strong);
-  border-radius: 8px;
+  /* Dark enough to say "there is more below" to weak eyes. */
+  background: color-mix(in srgb, var(--sub) 70%, transparent);
+  border-radius: 999px;
   border: 2px solid transparent;
   background-clip: padding-box;
 }

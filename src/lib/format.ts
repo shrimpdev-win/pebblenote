@@ -20,11 +20,17 @@ export function byteSize(bytes: number): string {
   return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
 }
 
-/** "chrome.exe" → "Chrome". */
+/** Program files that are not called what people call the program. */
+const APP_NAMES: Record<string, string> = {
+  excel: "Excel", winword: "Word", powerpnt: "PowerPoint", onenote: "OneNote", outlook: "Outlook", olk: "Outlook",
+  msedge: "Edge", "ms-teams": "Teams", code: "VS Code", windowsterminal: "Windows Terminal", snippingtool: "Snipping Tool", hwp: "HWP",
+};
+
+/** "chrome.exe" → "Chrome", "WINWORD.EXE" → "Word". */
 export function appName(exe: string | null): string | null {
   if (!exe) return null;
   const base = exe.replace(/\.exe$/i, "");
-  return base.charAt(0).toUpperCase() + base.slice(1);
+  return APP_NAMES[base.toLowerCase()] ?? base.charAt(0).toUpperCase() + base.slice(1);
 }
 
 export function fileName(path: string): string {

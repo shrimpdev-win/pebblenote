@@ -6,8 +6,9 @@ const calls = (page: Page, cmd: string) =>
 
 test("the first run explains history, flags shortcut clashes and starts only on consent (PRD-0.2 C-01/C-02)", async ({ page }) => {
   await openApp(page, "welcome");
-  await expect(page.getByRole("heading", { name: "Welcome to PebbleNote" })).toBeVisible();
-  await expect(page.getByText("Copied text and images are stored on this PC only.", { exact: false })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Keep what you copy, stick notes where you work" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "History stays on this PC" })).toBeVisible();
+  await expect(page.getByText("without encryption", { exact: false })).toBeVisible();
   await expect(page.getByText("Content copied from password managers", { exact: false })).toBeVisible();
   // Ctrl+Shift+V is the default clipboard shortcut and takes over "paste as plain text".
   await expect(page.getByText("paste as plain text", { exact: false })).toBeVisible();
@@ -24,7 +25,12 @@ for (const language of ["ko", "en", "ja", "zh-CN", "zh-TW"]) {
     // panels.rs opens it at 660x640. A card cut off by the footer and a hidden autostart
     // choice looked broken right after installing.
     await page.setViewportSize({ width: 660, height: 640 });
-    await openApp(page, "welcome", { settings: { language, resolvedLanguage: language } });
+    // The shipped defaults (shortcuts.rs): every one of them carries a "takes over" note.
+    await openApp(page, "welcome", { settings: { language, resolvedLanguage: language }, shortcuts: [
+      { action: "flyout", accelerator: "Ctrl+Shift+V" },
+      { action: "newNote", accelerator: "Ctrl+Shift+N" },
+      { action: "toggleNotes", accelerator: "Ctrl+Shift+H" },
+    ] });
     await expect(page.locator("html")).toHaveAttribute("lang", language);
     const content = page.locator("main > div").first();
     await expect.poll(() => content.evaluate((el) => el.scrollHeight - el.clientHeight)).toBeLessThanOrEqual(0);

@@ -42,6 +42,21 @@ async function emitVisibility(page: Page, visible: boolean, reset = true) {
   }, { visible, reset });
 }
 
+test("the banner says recording stopped while the capture worker is down, and goes when it is back", async ({ page }) => {
+  await openApp(page, "flyout");
+  await expect.poll(() => calls(page, "capture_health")).toHaveLength(1);
+  const banner = page.getByRole("status").filter({ hasText: "Recording has stopped" });
+  await expect(banner).toHaveCount(0);
+  const health = (workerRunning: boolean) => page.evaluate((workerRunning) => {
+    const mock = (window as any).__mock;
+    mock.emit("capture://health", { ...mock.health, workerRunning });
+  }, workerRunning);
+  await health(false);
+  await expect(banner).toBeVisible();
+  await health(true);
+  await expect(banner).toHaveCount(0);
+});
+
 test("native-hidden startup defers list/count queries despite a visible DOM and clipboard changes", async ({ page }) => {
   await nativeVisibility(page, false);
   await openApp(page, "flyout");

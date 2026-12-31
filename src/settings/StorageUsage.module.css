@@ -11,4 +11,4 @@
 .list dt small { display: block; color: var(--danger-text); font-size: 11px; }
 .total { margin-bottom: 4px; border-bottom: 1px solid var(--line); font-weight: 600; }
 .error { margin: 8px 0 0; color: var(--danger-text); font-size: 12px; line-height: 1.5; overflow-wrap: anywhere; }
-.error small { display: block; }
+.error small { display: block; font-size: 11px; }

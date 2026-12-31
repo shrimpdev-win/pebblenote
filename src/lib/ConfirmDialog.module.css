@@ -5,3 +5,8 @@
 .buttons button { min-height: 32px; font: inherit; border: 1px solid var(--line-strong); border-radius: var(--radius-btn); background: var(--input-bg); color: var(--text); padding: 6px 12px; cursor: pointer; }
 .buttons .danger { color: var(--danger-text); }
 .buttons button:disabled { opacity: .5; cursor: default; }
+/* The tag popup is only as wide as a menu. */
+@container (max-width: 340px) {
+  .overlay { padding: 10px; }
+  .dialog { padding: 14px; }
+}

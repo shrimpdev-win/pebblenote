@@ -15,7 +15,7 @@ async function openHistory(page: Page, pinned = false) {
     { id: 2, kind: "image", preview: "Keep this image", blobHash: "a".repeat(64), width: 200, height: 100 },
   ] });
   await expect(page.getByRole("option")).toHaveCount(2);
-  const pin = page.locator("header button[aria-pressed]");
+  const pin = page.getByRole("button", { name: /^(Always on top|Turn off always on top)$/ });
   await expect(pin).toBeEnabled();
   if (pinned) await pin.click();
   await expect(pin).toHaveAttribute("aria-pressed", String(pinned));
@@ -42,7 +42,7 @@ for (const pinned of [false, true]) {
         await page.keyboard.press(operation === "clip_paste_plain" ? "Shift+Enter" : "Enter");
       }
       await expect.poll(() => calls(page, operation)).toHaveLength(1);
-      await expect(page.getByText(/press Ctrl\+V yourself/)).toBeVisible();
+      await expect(page.getByText(/Press Ctrl\+V there\./)).toBeVisible();
       await page.clock.runFor(5000);
       expect(await calls(page, "flyout_hide")).toHaveLength(0);
       expect(await page.evaluate(() => (window as any).__mock.hidden)).toBe(false);

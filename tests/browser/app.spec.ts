@@ -16,6 +16,40 @@ test("failed saves keep text/draft and reject a close ACK until retry", async ({
   await expect.poll(() => page.evaluate(() => localStorage.getItem("pn.note.draft.1"))).toBe(null);
 });
 
+for (const fontSize of [13, 20]) test(`the smallest note at ${fontSize}px keeps Retry in reach under a long save error`, async ({ page }) => {
+  await page.setViewportSize({ width: 200, height: 160 });
+  await openApp(page, "note-1", { fontSize });
+  // The mock is injected into the page, so its shape is only declared here.
+  type Injected = Window & { __saveFails: boolean; __mock: { note: { contentText: string } }; __TAURI_INTERNALS__: { invoke: (cmd: string, args?: unknown) => Promise<unknown> } };
+  await page.evaluate(() => {
+    const target = window as unknown as Injected;
+    const invoke = target.__TAURI_INTERNALS__.invoke.bind(target.__TAURI_INTERNALS__);
+    target.__saveFails = true;
+    target.__TAURI_INTERNALS__.invoke = async (cmd, args) => {
+      if (cmd === "note_save" && target.__saveFails) throw new Error(`database error: ${"the disk could not be written. ".repeat(8)}`);
+      return invoke(cmd, args);
+    };
+  });
+  await page.locator(".tiptap").fill("Unsaved words");
+  await expect(page.getByRole("alert")).toContainText("Could not save");
+  const retry = page.getByRole("button", { name: "Retry saving", exact: true });
+  await expect(retry).toBeInViewport({ ratio: 1 });
+  expect(await retry.evaluate((button) => {
+    const box = button.getBoundingClientRect();
+    return document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2) === button;
+  })).toBe(true);
+  await page.evaluate(() => {
+    const target = window as unknown as Injected;
+    target.__saveFails = false;
+  });
+  await retry.click();
+  await expect(page.getByRole("alert")).toHaveCount(0);
+  await expect.poll(() => page.evaluate(() => {
+    const target = window as unknown as Injected;
+    return target.__mock.note.contentText;
+  })).toBe("Unsaved words");
+});
+
 test("flush ACK waits for the actual pending save and timeout resumes editing", async ({ page }) => {
   await openApp(page, "note-1", { save: "hold" });
   await page.locator(".tiptap").fill("Delayed write");

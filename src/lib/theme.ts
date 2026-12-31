@@ -9,7 +9,10 @@ const BASE_FONT_PX = 13;
 /** Windows that get the native Mica backdrop (src-tauri/src/panels.rs). */
 const MICA_WINDOWS = ["library", "settings"];
 
-/** Inline overrides belong only to the clipboard window. Removing every owned token
+/** The clipboard window and the two popups that open beside it share its custom colours. */
+const CLIPBOARD_WINDOWS = ["flyout", "tagpanel", "bulkpanel"];
+
+/** Inline overrides belong only to the clipboard windows. Removing every owned token
  * first lets any of the five themes (and the OS colour preference) take over again. */
 const CLIPBOARD_TOKENS = [
   "--panel", "--panel-bg", "--panel-solid", "--card", "--input-bg", "--code-bg",
@@ -71,13 +74,14 @@ export function useTheme() {
     let clipboardColors: ClipboardColors | undefined;
     const label = getCurrentWindow().label;
     const micaWindow = MICA_WINDOWS.includes(label);
+    const clipboardWindow = CLIPBOARD_WINDOWS.includes(label);
     const apply = (s: Pick<AppSettings, "theme" | "mode" | "fontSize" | "noteTitleAlwaysVisible" | "windowMica" | "micaSupported" | "clipboardColors">) => {
       if (disposed) return;
       const root = document.documentElement;
       // Title visibility is independent of the painted surface: updating it must
       // not restart the editor or its native surface-readiness handshake.
       root.toggleAttribute("data-note-title-always-visible", label.startsWith("note-") && s.noteTitleAlwaysVisible === true);
-      const appearance = JSON.stringify([s.theme, s.mode, s.fontSize, s.windowMica, s.micaSupported, label === "flyout" ? s.clipboardColors : undefined]);
+      const appearance = JSON.stringify([s.theme, s.mode, s.fontSize, s.windowMica, s.micaSupported, clipboardWindow ? s.clipboardColors : undefined]);
       if (appearance === appliedAppearance) return;
       appliedAppearance = appearance;
       // data-skin selects the design theme (styles/skins.css); fluent is the token default.
@@ -93,7 +97,7 @@ export function useTheme() {
       // they matter: window roots use `height: 100%` (html/body/#root are 100%) instead of
       // `100vh`, and client coordinates are divided by uiZoom() before use as CSS px.
       root.style.zoom = s.fontSize && s.fontSize !== BASE_FONT_PX ? String(s.fontSize / BASE_FONT_PX) : "";
-      if (label === "flyout") {
+      if (clipboardWindow) {
         clipboardColors = s.clipboardColors;
         applyClipboardColors(clipboardColors);
       }
@@ -119,7 +123,7 @@ export function useTheme() {
     const preference = window.matchMedia("(prefers-color-scheme: dark)");
     const changed = () => {
       if (disposed) return;
-      if (label === "flyout") applyClipboardColors(clipboardColors);
+      if (clipboardWindow) applyClipboardColors(clipboardColors);
       setVersion((previous) => previous ? previous + 1 : 0);
     };
     preference.addEventListener("change", changed);

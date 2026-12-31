@@ -2,8 +2,8 @@ import { expect, test, type Locator, type Page } from "@playwright/test";
 import { applyToExisting, openApp } from "./mock";
 
 type Command = "shortcut_set" | "shortcut_reset" | "shortcuts_suspend" | "shortcuts_resume";
-const recorder = (page: Page, label = "Open clipboard history") => page.getByRole("button", { name: new RegExp(`^${label} `) }).filter({ has: page.locator("kbd") }).or(page.getByRole("button", { name: `${label} Press a new shortcut… (Esc to cancel)`, exact: true }));
-const reset = (page: Page, label = "Open clipboard history") => page.getByRole("button", { name: `${label}: Default`, exact: true });
+const recorder = (page: Page, label = "Open the clipboard window") => page.getByRole("button", { name: new RegExp(`^${label} `) }).filter({ has: page.locator("kbd") }).or(page.getByRole("button", { name: `${label} Press a new shortcut… (Esc to cancel)`, exact: true }));
+const reset = (page: Page, label = "Open the clipboard window") => page.getByRole("button", { name: `${label}: Default`, exact: true });
 const commands = (page: Page) => page.evaluate(() => (window as any).__shortcutTest.calls);
 
 async function prepare(page: Page) {

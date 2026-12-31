@@ -1,19 +1,19 @@
 import { memo, useEffect, useRef, useState } from "react";
 import { useT, type Key } from "../i18n";
-import { TrashIcon } from "../lib/TrashIcon";
 import { blobUrl, type Clip, type Tag } from "../lib/api";
 import { appName, byteSize, fileName, relativeTime } from "../lib/format";
+import { Icon, type IconName } from "../lib/Icon";
+import type { MenuPoint } from "./ContextMenu";
 import styles from "./Flyout.module.css";
-import { IconLabel, plainLabel } from "../lib/IconLabel";
 
-const KIND_LABEL: Record<Clip["kind"], Key> = {
-  text: "clip.kind.text",
-  link: "clip.kind.link",
-  email: "clip.kind.email",
-  color: "clip.kind.color",
-  code: "clip.kind.code",
-  image: "clip.kind.image",
-  files: "clip.kind.files",
+const KINDS: Record<Clip["kind"], { label: Key; icon: IconName }> = {
+  text: { label: "clip.kind.text", icon: "text" },
+  link: { label: "clip.kind.link", icon: "link" },
+  email: { label: "clip.kind.email", icon: "email" },
+  color: { label: "clip.kind.color", icon: "color" },
+  code: { label: "clip.kind.code", icon: "code" },
+  image: { label: "clip.kind.image", icon: "image" },
+  files: { label: "clip.kind.files", icon: "file" },
 };
 
 interface Props {
@@ -26,13 +26,19 @@ interface Props {
   checked?: boolean;
   busy?: boolean;
   onSelect: (index: number, event?: React.MouseEvent) => void;
+  /** Same as Enter on the current card: paste into the previous window. */
+  onPaste: (clip: Clip) => void;
   /** Double-click: put the clip on the clipboard without pasting it anywhere. */
   onCopy: (clip: Clip) => void;
   onPin: (clip: Clip) => void;
-  onTag?: (clip: Clip, anchor: { x: number; y: number }) => void;
+  /** Opens the tag popover beside the tag button, which also closes it. */
+  onTag?: (clip: Clip, opener: HTMLElement) => void;
   onTagClick?: (tagId: number) => void;
   onDelete: (clip: Clip) => void;
-  onContextMenu: (clip: Clip, e: React.MouseEvent) => void;
+  /** This card's More menu is open. */
+  menuOpen?: boolean;
+  /** Opens the card's menu: at the right click, or beside the More button, which also closes it. */
+  onContextMenu: (clip: Clip, at: MenuPoint) => void;
   /** A drag that ended (anywhere); the backend checks whether the cursor left the flyout. */
   onDragOut: (clip: Clip) => void;
   onImageHover: (clip: Clip, event: React.PointerEvent<HTMLDivElement>) => void;
@@ -49,14 +55,18 @@ function fileSummary(text: string, t: T): string {
   return fileName(files[0] ?? "") + (files.length > 1 ? t("clip.moreFiles", { n: files.length - 1 }) : "");
 }
 
+/** The picture of an image or files clip. A gallery tile keeps one height around it. */
+function Thumb({ hash, gallery }: { hash: string; gallery: boolean }) {
+  const image = <img className={styles.thumb} src={blobUrl("thumb", hash)} alt="" draggable={false} />;
+  return gallery ? <div className={styles.tile} data-thumb="">{image}</div> : image;
+}
+
 function Body({ clip, t, imageGallery }: { clip: Clip; t: T; imageGallery: boolean }) {
   const text = clip.preview ?? "";
-  if (imageGallery && clip.kind === "files" && clip.blobHash) {
-    return <img className={styles.thumb} src={blobUrl("thumb", clip.blobHash)} alt="" draggable={false} />;
-  }
+  if (imageGallery && clip.kind === "files" && clip.blobHash) return <Thumb hash={clip.blobHash} gallery />;
   switch (clip.kind) {
     case "image":
-      return clip.blobHash ? <img className={styles.thumb} src={blobUrl("thumb", clip.blobHash)} alt="" draggable={false} /> : null;
+      return clip.blobHash ? <Thumb hash={clip.blobHash} gallery={imageGallery} /> : null;
     case "files": {
       const files = text.split("\n").filter(Boolean);
       return (
@@ -85,16 +95,17 @@ function Body({ clip, t, imageGallery }: { clip: Clip; t: T; imageGallery: boole
   }
 }
 
-function meta(clip: Clip, t: T): string {
-  const parts = [t(KIND_LABEL[clip.kind])];
-  if ((clip.kind === "image" || clip.kind === "files") && clip.width && clip.height) {
-    parts.push(`${clip.width}×${clip.height}`);
-  }
-  parts.push(relativeTime(clip.lastUsedAt));
-  if (clip.kind === "image") parts.push(byteSize(clip.byteSize));
+/** `full` names the card and fills the tooltip; gallery tiles only show `brief` (when and where). */
+function meta(clip: Clip, t: T): { full: string; brief: string } {
+  const when = relativeTime(clip.lastUsedAt);
   const app = clip.isCapture ? t("clip.capture") : appName(clip.sourceExe);
-  if (app) parts.push(app);
-  return parts.join(" · ");
+  const dimensions = (clip.kind === "image" || clip.kind === "files") && clip.width && clip.height
+    ? `${clip.width}×${clip.height}` : null;
+  const facts = [t(KINDS[clip.kind].label), dimensions, when, clip.kind === "image" ? byteSize(clip.byteSize) : null, app];
+  return {
+    full: facts.filter(Boolean).join(" · "),
+    brief: [when, app].filter(Boolean).join(" · "),
+  };
 }
 
 export const ClipCard = memo(function ClipCard({
@@ -107,18 +118,20 @@ export const ClipCard = memo(function ClipCard({
   checked = false,
   busy = false,
   onSelect,
+  onPaste,
   onCopy,
   onPin,
   onTag,
   onTagClick,
   onDelete,
+  menuOpen = false,
   onContextMenu,
   onDragOut,
   onImageHover,
   onImageLeave,
 }: Props) {
   const t = useT();
-  const metadata = meta(clip, t);
+  const { full, brief } = meta(clip, t);
   const contentLabel = clip.kind === "files" ? fileSummary(clip.preview ?? "", t) : clip.preview ?? "";
   const ref = useRef<HTMLDivElement>(null);
   // Pointer drag (not HTML5 DnD, which would hand text to the drop target): the pointer is
@@ -145,7 +158,7 @@ export const ClipCard = memo(function ClipCard({
       id={`clip-${clip.id}`}
       role="option"
       aria-selected={selectionMode ? checked : selected}
-      aria-label={`${clip.pinned ? `${t("clip.pinnedLabel")} · ` : ""}${plainLabel(metadata)} ${contentLabel}`}
+      aria-label={`${clip.pinned ? `${t("clip.pinnedLabel")} · ` : ""}${full} ${contentLabel}`}
       aria-description={clip.kind === "files" ? clip.preview ?? undefined : undefined}
       className={`${styles.item} ${selected ? styles.sel : ""} ${checked ? styles.checked : ""} ${dragging ? styles.dragging : ""}`}
       onDragStart={(e) => e.preventDefault()}
@@ -182,14 +195,76 @@ export const ClipCard = memo(function ClipCard({
       title={clip.sourceTitle ?? undefined}
     >
       <div className={styles.meta}>
-        {selectionMode && <span className={styles.selectionCheck} aria-hidden="true">{checked ? "✓" : ""}</span>}
+        {selectionMode && <span className={styles.selectionCheck} aria-hidden="true">{checked && <Icon name="check" size={12} />}</span>}
+        {clip.pinned && <span className={styles.pinMark}><Icon name="pin" size={12} filled /></span>}
+        <Icon name={KINDS[clip.kind].icon} size={12} />
         {/* Keep a word boundary between metadata and the preview in text/name computation. */}
-        <span className={styles.metaText} title={metadata}><IconLabel text={metadata} />{" "}</span>
-        {clip.pinned && <span className={styles.pinMark} aria-hidden="true">📌</span>}
+        <span className={styles.metaText} title={full}>{imageGallery ? brief : full}{" "}</span>
+        {!selectionMode && (
+          <div className={styles.actions} onMouseDown={(e) => e.stopPropagation()}>
+            <button
+              type="button"
+              className={styles.pasteBtn}
+              disabled={busy}
+              tabIndex={-1}
+              aria-label={t("clip.paste")}
+              title={t("clip.paste")}
+              // The second click of a double-click must not paste a second time.
+              onClick={(e) => { if (e.detail < 2) onPaste(clip); }}
+            >
+              <Icon name="paste" size={14} />
+              <span className={styles.pasteLabel}>{t("menu.paste")}</span>
+            </button>
+            {/* Narrow cards drop the middle actions: the More menu has all of them. */}
+            {onTag && (
+              <button
+                type="button"
+                className={styles.extraAction}
+                disabled={busy}
+                tabIndex={-1}
+                aria-label={t("clip.tags")}
+                title={t("clip.tags")}
+                onClick={(e) => {
+                  // A double-click opens it and leaves it open.
+                  if (e.detail > 1) return;
+                  // The card becomes current: the popup is about it, and focus returns to the list.
+                  onSelect(index);
+                  onTag(clip, e.currentTarget);
+                }}
+              >
+                <Icon name="tag" size={14} />
+              </button>
+            )}
+            <button type="button" className={styles.extraAction} disabled={busy} tabIndex={-1} aria-label={clip.pinned ? t("clip.unpin") : t("clip.pin")} title={clip.pinned ? t("clip.unpin") : t("clip.pin")} onClick={() => onPin(clip)}>
+              <Icon name={clip.pinned ? "unpin" : "pin"} size={14} />
+            </button>
+            <button type="button" className={`${styles.dangerBtn} ${styles.extraAction}`} disabled={busy} tabIndex={-1} aria-label={t("clip.delete")} title={t("clip.delete")} onClick={() => onDelete(clip)}>
+              <Icon name="trash" size={14} />
+            </button>
+            <button
+              type="button"
+              disabled={busy}
+              tabIndex={-1}
+              aria-haspopup="menu"
+              aria-expanded={menuOpen}
+              aria-label={t("clip.more")}
+              title={t("clip.more")}
+              onClick={(e) => {
+                if (e.detail > 1) return;
+                const rect = e.currentTarget.getBoundingClientRect();
+                // The card becomes current, so the list has the focus again when the menu closes.
+                onSelect(index);
+                onContextMenu(clip, { clientX: rect.left, clientY: rect.bottom + 4, opener: e.currentTarget });
+              }}
+            >
+              <Icon name="more" size={14} />
+            </button>
+          </div>
+        )}
       </div>
       <Body clip={clip} t={t} imageGallery={imageGallery} />
       {tags && tags.length > 0 && (
-        <div className={styles.cardTags} onMouseDown={(e) => e.stopPropagation()}>
+        <div className={styles.cardTags}>
           {tags.slice(0, 3).map((tag) => (
             <button
               key={tag.id}
@@ -197,6 +272,8 @@ export const ClipCard = memo(function ClipCard({
               tabIndex={-1}
               className={styles.cardTagPill}
               title={tag.name}
+              // A tag filters; the rest of the row selects the card like any other part of it.
+              onMouseDown={(e) => e.stopPropagation()}
               onClick={(e) => {
                 e.stopPropagation();
                 onTagClick?.(tag.id);
@@ -209,32 +286,6 @@ export const ClipCard = memo(function ClipCard({
           {tags.length > 3 && <span className={styles.cardTagMore}>+{tags.length - 3}</span>}
         </div>
       )}
-      <div className={styles.actions} onMouseDown={(e) => e.stopPropagation()}>
-        {onTag && (
-          <button
-            type="button"
-            disabled={busy}
-            tabIndex={-1}
-            aria-label={t("clip.tags")}
-            title={t("clip.tags")}
-            onClick={(e) => {
-              const rect = e.currentTarget.getBoundingClientRect();
-              onTag(clip, { x: rect.left, y: rect.bottom + 4 });
-            }}
-          >
-            <svg aria-hidden="true" focusable="false" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-              <path d="M12 2H2v10l9.29 9.29a1 1 0 0 0 1.41 0l6.59-6.59a1 1 0 0 0 0-1.41Z" />
-              <circle cx="7" cy="7" r="1.5" fill="currentColor" stroke="none" />
-            </svg>
-          </button>
-        )}
-        <button type="button" disabled={busy} tabIndex={-1} aria-label={clip.pinned ? t("clip.unpin") : t("clip.pin")} title={clip.pinned ? t("clip.unpin") : t("clip.pin")} onClick={() => onPin(clip)}>
-          {clip.pinned ? "📍" : "📌"}
-        </button>
-        <button type="button" disabled={busy} tabIndex={-1} aria-label={t("clip.delete")} title={t("clip.delete")} onClick={() => onDelete(clip)}>
-          <TrashIcon />
-        </button>
-      </div>
     </div>
   );
 });

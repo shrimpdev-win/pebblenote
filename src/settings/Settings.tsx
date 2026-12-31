@@ -4,7 +4,7 @@ import { LANGUAGES, t as translate, useT, type Key } from "../i18n";
 import { api, blobUrl, settingsApi, type AppInfo, type AppRule, type AppSettings, type AppSettingsPatch, type AutostartStatus, type BackupInfo, type BackupStatus, type CaptureHealth, type Mode, type NoteColor, type ShortcutAction, type Skin, type Tag } from "../lib/api";
 import { byteSize } from "../lib/format";
 import { ColorPicker } from "../lib/ColorPicker";
-import { contrastText, cssColorHex, normalizeHex, noteColorHex, notePaper } from "../lib/colors";
+import { contrastText, cssColorHex, normalizeHex, noteBar, noteColorHex, notePaper } from "../lib/colors";
 import { BG_POSITIONS } from "../note/Background";
 import { BackgroundClarity } from "../note/BackgroundClarity";
 import { ShortcutRecorder } from "./ShortcutRecorder";
@@ -14,8 +14,8 @@ import { ExcludedAppsBlock } from "./ExcludedAppsBlock";
 import styles from "./Settings.module.css";
 import { errorText } from "../lib/errors";
 import { findExcludedApp, validateSourceExe } from "../lib/exclusions";
-import { IconLabel } from "../lib/IconLabel";
-import { shortcutConflict } from "../lib/shortcutConflicts";
+import { ConfirmDialog } from "../lib/ConfirmDialog";
+import { Icon, type IconName } from "../lib/Icon";
 import { currentVersion, UPDATE_ENDPOINT, UPDATE_PAGE_URL, type UpdateResult } from "../lib/update";
 import { checkAndCache, clearSkipped, setAutoCheck, useUpdatePreferences } from "../lib/updateNotice";
 import appIcon from "../assets/app-icon.png";
@@ -28,30 +28,6 @@ const NOTE_COLORS: { id: NoteColor; name: Key }[] = [
   { id: "purple", name: "note.color.purple" },
   { id: "gray", name: "note.color.gray" },
 ];
-
-/** Line icons in the style of lib/NavIcon (PRD-0.2 D-16): emoji differ between Windows versions. */
-const ICONS = {
-  display: "M5 7V5h14v2M12 5v14M9 19h6",
-  note: "M5 4h14v11l-5 5H5zM14 20v-5h5",
-  clipboard: "M9 4h6v3H9zM7 5H5v16h14V5h-2M9 12h6M9 16h4",
-  shortcuts: "M3 6h18v12H3zM7 10h.01M11 10h.01M15 10h.01M7 14h10",
-  data: "M5 4h11l3 3v13H5zM8 4v5h7V4M8 20v-6h8v6",
-  help: "M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18ZM9.5 9a2.5 2.5 0 1 1 3.5 2.3c-.6.3-1 .9-1 1.6v.6M12 17h.01",
-  search: "M10.5 17a6.5 6.5 0 1 0 0-13 6.5 6.5 0 0 0 0 13ZM20 20l-4.6-4.6",
-  check: "M5 12.5l4.5 4.5L19 7.5",
-  chevron: "M9 6l6 6-6 6",
-  close: "M6 6l12 12M18 6L6 18",
-};
-type IconKind = keyof typeof ICONS;
-
-function Icon({ kind, size = 16 }: { kind: IconKind; size?: number }) {
-  return (
-    <svg aria-hidden="true" focusable="false" width={size} height={size} viewBox="0 0 24 24" fill="none"
-      stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" className={styles.icon}>
-      <path d={ICONS[kind]} />
-    </svg>
-  );
-}
 
 type Section = "general" | "background" | "clipboard" | "shortcuts" | "data" | "help";
 const SECTION_KEY = "pn.settings.section";
@@ -86,11 +62,11 @@ const APPLY_PARTS: { id: ApplyPart; label: Key }[] = [
 ];
 
 /** The ids are also sent by the tray and other windows; only the labels were renamed. */
-const SECTIONS: { id: Section; label: Key; title: Key; icon: IconKind }[] = [
-  { id: "general", label: "settings.nav.general", title: "settings.general", icon: "display" },
+const SECTIONS: { id: Section; label: Key; title: Key; icon: IconName }[] = [
+  { id: "general", label: "settings.nav.general", title: "settings.general", icon: "text" },
   { id: "background", label: "settings.nav.background", title: "settings.background", icon: "note" },
   { id: "clipboard", label: "settings.nav.clipboard", title: "settings.clipboard", icon: "clipboard" },
-  { id: "shortcuts", label: "settings.nav.shortcuts", title: "settings.shortcuts", icon: "shortcuts" },
+  { id: "shortcuts", label: "settings.nav.shortcuts", title: "settings.shortcuts", icon: "keyboard" },
   { id: "data", label: "settings.nav.data", title: "settings.data", icon: "data" },
   { id: "help", label: "settings.nav.help", title: "help.title", icon: "help" },
 ];
@@ -103,7 +79,7 @@ type RowId =
   | "tabDisplay" | "clipboardColors" | "captureHealth" | "clearClips"
   | "shortcutFlyout" | "shortcutNewNote" | "shortcutToggleNotes"
   | "backup" | "restore" | "export" | "dataDir" | "storage" | "support"
-  | "helpGlobal" | "helpFlyout" | "helpNotes" | "update" | "updateAuto" | "licenses";
+  | "helpGlobal" | "helpFlyout" | "helpNotes" | "helpLibrary" | "update" | "updateAuto" | "licenses";
 
 /** Where every setting lives. Rarely needed rows fold away; irreversible ones stand apart. */
 const LAYOUT: Record<Section, { groups: { caption?: Key; rows: RowId[] }[]; advanced?: RowId[]; danger?: RowId[] }> = {
@@ -130,7 +106,9 @@ const LAYOUT: Record<Section, { groups: { caption?: Key; rows: RowId[] }[]; adva
     groups: [{ rows: ["backup", "restore"] }, { rows: ["export", "dataDir"] }],
     advanced: ["storage", "support"],
   },
-  help: { groups: [{ rows: ["helpGlobal"] }, { rows: ["helpFlyout"] }, { rows: ["helpNotes"] }, { rows: ["update", "updateAuto", "licenses"] }] },
+  help: {
+    groups: [{ rows: ["helpGlobal"] }, { rows: ["helpFlyout"] }, { rows: ["helpNotes"] }, { rows: ["helpLibrary"] }, { rows: ["update", "updateAuto", "licenses"] }],
+  },
 };
 
 /** Opening section requested by another window (e.g. the flyout's settings button). */
@@ -140,16 +118,19 @@ function takeRequestedSection(): Section | null {
   return s && SECTIONS.some((x) => x.id === s) ? s : null;
 }
 
-function Keys({ keys }: { keys: string }) {
+/** A help row's left column: key combinations ("Ctrl+C") and gestures that are not keys. */
+type HelpKey = string | { word: string };
+
+function Keys({ keys }: { keys: HelpKey[] }) {
   return (
     <span className={styles.keys}>
-      {keys.split(" / ").map((k, i) => (
-        // Each combo stays on one line; the list of combos wraps.
+      {keys.map((key, i) => (
+        // Each combo stays on one line; the list of combos wraps, never starting a line with "/".
         <span key={i} className={styles.combo}>
-          {i > 0 && <span className={styles.slash}>/</span>}
-          {k.split("+").map((part, j) => (
-            <kbd key={j}>{part}</kbd>
-          ))}
+          {typeof key === "string"
+            ? key.split("+").map((part, j) => <kbd key={j}>{part}</kbd>)
+            : <em>{key.word}</em>}
+          {i < keys.length - 1 && <span className={styles.slash}>/</span>}
         </span>
       ))}
     </span>
@@ -162,13 +143,12 @@ const SHORTCUT_LABELS: Record<ShortcutAction, Key> = {
   toggleNotes: "settings.shortcut.toggleNotes",
 };
 
-/** Theme previews: tile background + accent, taken from design/0x-*.html. */
-const SKINS: { id: Skin; label: Key; bg: string; fg: string }[] = [
-  { id: "fluent", label: "theme.fluent", bg: "linear-gradient(135deg, #dfe8ff, #c8b6ff)", fg: "#2b6cff" },
-  { id: "paper", label: "theme.paper", bg: "#c9a77c", fg: "#fdeb8b" },
-  { id: "neon", label: "theme.neon", bg: "#0b0e14", fg: "#3df5a7" },
-  { id: "aurora", label: "theme.aurora", bg: "linear-gradient(135deg, #ff7eb3, #7f5bff 55%, #22d3ee)", fg: "#ffffff" },
-  { id: "pop", label: "theme.pop", bg: "#ffe14d", fg: "#111111" },
+const SKINS: { id: Skin; label: Key }[] = [
+  { id: "fluent", label: "theme.fluent" },
+  { id: "paper", label: "theme.paper" },
+  { id: "neon", label: "theme.neon" },
+  { id: "aurora", label: "theme.aurora" },
+  { id: "pop", label: "theme.pop" },
 ];
 
 const RETENTION_DAYS = [1, 3, 7, 30, 90, 0];
@@ -275,6 +255,46 @@ function Group({ caption, children }: { caption?: string; children: ReactNode })
   );
 }
 
+/** A control that is disabled while its change is saved drops keyboard focus to <body>.
+ * Give it back once the control is enabled again, unless the user has focused or clicked
+ * something else meanwhile. A control that is removed instead hands focus to the element its
+ * `data-focus-after` names. Blocks marked `data-own-focus` place focus themselves. */
+function useKeepFocus() {
+  useEffect(() => {
+    let held: HTMLElement | null = null;
+    let wasDisabled = false;
+    const onFocusIn = (event: FocusEvent) => {
+      const target = event.target;
+      held = target instanceof HTMLElement && !target.closest("[data-own-focus]") ? target : null;
+      wasDisabled = false;
+    };
+    const onPointerDown = (event: PointerEvent) => {
+      // Clicking the focused control itself fires no new focusin.
+      if (!(event.target instanceof Node && held?.contains(event.target))) held = null;
+    };
+    const observer = new MutationObserver((records) => {
+      if (held && !held.isConnected) {
+        const next = held.dataset.focusAfter;
+        held = next ? document.getElementById(next) : null;
+        wasDisabled = true;
+      }
+      if (!held) return;
+      wasDisabled ||= records.some((record) => record.type === "attributes" && record.target.contains(held));
+      if (!wasDisabled || held.matches(":disabled")) return;
+      wasDisabled = false;
+      if (document.activeElement === document.body) held.focus();
+    });
+    document.addEventListener("focusin", onFocusIn);
+    document.addEventListener("pointerdown", onPointerDown, true);
+    observer.observe(document.body, { subtree: true, childList: true, attributes: true, attributeFilter: ["disabled"] });
+    return () => {
+      observer.disconnect();
+      document.removeEventListener("focusin", onFocusIn);
+      document.removeEventListener("pointerdown", onPointerDown, true);
+    };
+  }, []);
+}
+
 interface RowSpec {
   /** Text the search box matches, in the current language. */
   words: (string | undefined)[];
@@ -285,6 +305,8 @@ interface RowSpec {
 
 export default function Settings() {
   const t = useT();
+  useKeepFocus();
+  const noImageCard = useRef<HTMLButtonElement>(null);
   const [section, setSection] = useState<Section>(() => takeRequestedSection() ?? "general");
   const [query, setQuery] = useState("");
   const [advancedOpen, setAdvancedOpen] = useState<Partial<Record<Section, boolean>>>({});
@@ -299,7 +321,10 @@ export default function Settings() {
   const [shortcuts, setShortcuts] = useState<Record<ShortcutAction, string> | null>(null);
   const [activeShortcut, setActiveShortcut] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
-  const [confirmClear, setConfirmClear] = useState<null | "unpinned" | "all">(null);
+  const [confirmClear, setConfirmClear] = useState<{ all: boolean; message: string } | null>(null);
+  /** A lower history limit, waiting for confirmation. */
+  const [trim, setTrim] = useState<{ patch: AppSettingsPatch; message: string } | null>(null);
+  const limitRequest = useRef(0);
   const [backups, setBackups] = useState<BackupInfo[]>([]);
   const [confirmRestore, setConfirmRestore] = useState<string | null>(null);
   const [health, setHealth] = useState<CaptureHealth | null>(null);
@@ -575,6 +600,16 @@ export default function Settings() {
     // Restart the timer so an older one cannot hide a newer message early.
     noticeTimer.current = window.setTimeout(() => setNotice(null), 5000);
   };
+  const askClear = async (all: boolean) => {
+    try {
+      const message = all
+        ? t("settings.clearAllMessage", { n: (await api.clipsStats()).total.toLocaleString() })
+        : t("settings.clearUnpinnedMessage");
+      setConfirmClear({ all, message });
+    } catch (e) {
+      flash(errorText(e));
+    }
+  };
 
   if (!settings || !shortcuts || !info) return <div className={styles.loading} role={notice ? "alert" : "status"}>
     {notice || t("common.loading")}
@@ -662,40 +697,62 @@ export default function Settings() {
     });
   };
 
+  /** A lower limit deletes history right away, so it is asked about first; 0 means unlimited. */
+  const changeLimit = async (key: "retentionDays" | "maxItems", next: number) => {
+    const request = ++limitRequest.current;
+    const patch = key === "retentionDays" ? { retentionDays: next } : { maxItems: next };
+    if ((next || Infinity) < (settings[key] || Infinity)) {
+      // When the count cannot be read, ask anyway.
+      const total = await api.clipsStats().then((stats) => stats.total, () => Infinity);
+      if (request !== limitRequest.current) return;
+      if (total > (key === "maxItems" ? next : 0)) {
+        const message = key === "retentionDays"
+          ? t("settings.trimRetentionMessage", { days: next })
+          : t("settings.trimCountMessage", { n: next.toLocaleString() });
+        setTrim({ patch, message });
+        return;
+      }
+    }
+    await update(patch);
+  };
+
   const appRules = deriveAppRules(settings);
   const workerStopped = Boolean(health && !info.capturePaused && !health.workerRunning);
   const captureState = info.capturePaused ? "paused" : workerStopped ? "stopped" : "on";
-  const formatShortcutHelp = (accelerator: string) =>
-    accelerator.trim() ? acceleratorLabels(accelerator).join("+") : "";
-  const helpGroups: { id: RowId; title: string; rows: string[][]; note?: string }[] = [
+  const globalKeys = (accelerator: string) => (accelerator.trim() ? [acceleratorLabels(accelerator).join("+")] : []);
+  const helpGroups: { id: RowId; title: string; rows: [HelpKey[], string][]; note?: string }[] = [
     {
       id: "helpGlobal",
       title: t("help.global"),
       rows: [
-        [formatShortcutHelp(shortcuts.flyout), t("help.f.open")],
-        [formatShortcutHelp(shortcuts.newNote), t("settings.shortcut.newNote")],
-        [formatShortcutHelp(shortcuts.toggleNotes), t("settings.shortcut.toggleNotes")],
+        [globalKeys(shortcuts.flyout), t("help.f.open")],
+        [globalKeys(shortcuts.newNote), t("settings.shortcut.newNote")],
+        [globalKeys(shortcuts.toggleNotes), t("settings.shortcut.toggleNotes")],
       ],
     },
     {
       id: "helpFlyout",
       title: t("help.flyout"),
       rows: [
-        ["↑ / ↓", t("help.f.move")],
-        ["Enter", t("help.f.paste")],
-        ["Shift+Enter", t("menu.pastePlain")],
-        [`Ctrl+C / ${t("help.doubleClick")}`, t("help.f.copy")],
-        ["Ctrl+P", t("help.f.pin")],
-        ["Ctrl+M", t("help.f.toNote")],
-        ["Ctrl+S", t("help.f.save")],
-        ["Space", t("help.f.preview")],
-        ["Del", t("help.f.delete")],
-        ["Ctrl+Tab / Ctrl+Shift+Tab", t("help.f.tabs")],
-        ["Tab / Shift+Tab", t("help.f.focus")],
-        ["Shift+F10", t("help.f.menu")],
-        ["Esc", t("help.f.close")],
-        [t("help.rightClick"), t("help.f.menu")],
-        [t("help.hover"), t("help.f.hover")],
+        [["↑", "↓"], t("help.f.move")],
+        [["PageUp", "PageDown", "Home", "End"], t("help.f.jump")],
+        [["Enter"], t("help.f.paste")],
+        [["Shift+Enter"], t("menu.pastePlain")],
+        [["Ctrl+C", { word: t("help.doubleClick") }], t("help.f.copy")],
+        [["Ctrl+P"], t("help.f.pin")],
+        [["Ctrl+M"], t("help.f.toNote")],
+        [["Ctrl+S"], t("help.f.save")],
+        [["Space"], t("help.f.preview")],
+        [["Ctrl+A"], t("help.f.selectAll")],
+        [["Space", "Shift+↑", "Shift+↓"], t("help.f.pick")],
+        [["Del"], t("help.f.delete")],
+        [["Ctrl+Z"], t("help.f.undo")],
+        [["Ctrl+Tab", "Ctrl+Shift+Tab"], t("help.f.tabs")],
+        [["Tab", "Shift+Tab"], t("help.f.focus")],
+        [["Shift+F10"], t("help.f.menu")],
+        [["Esc"], t("help.f.close")],
+        [[{ word: t("help.rightClick") }], t("help.f.menu")],
+        [[{ word: t("help.hover") }], t("help.f.hover")],
       ],
       note: t("help.f.behavior"),
     },
@@ -703,30 +760,39 @@ export default function Settings() {
       id: "helpNotes",
       title: t("help.notes"),
       rows: [
-        ["Ctrl+B / Ctrl+I / Ctrl+U", t("help.n.format")],
-        ["Ctrl+Shift+X", t("help.n.strike")],
-        ["Ctrl+Shift+7 / Ctrl+Shift+8 / Ctrl+Shift+9", t("help.n.lists")],
-        ["Markdown", t("help.n.markdown")],
-        [t("help.toolbar"), t("help.n.toolbar")],
-        ["Ctrl+V", t("help.n.image")],
+        [["Ctrl+B", "Ctrl+I", "Ctrl+U"], t("help.n.format")],
+        [["Ctrl+Shift+X"], t("help.n.strike")],
+        [["Ctrl+Shift+7", "Ctrl+Shift+8", "Ctrl+Shift+9"], t("help.n.lists")],
+        [[{ word: "Markdown" }], t("help.n.markdown")],
+        [[{ word: t("help.toolbar") }], t("help.n.toolbar")],
+        [["Ctrl+V"], t("help.n.image")],
       ],
       note: t("help.n.bar"),
     },
+    {
+      id: "helpLibrary",
+      title: t("settings.noteLibrary"),
+      rows: [
+        [["←", "↑", "→", "↓"], t("help.f.move")],
+        [["PageUp", "PageDown", "Home", "End"], t("help.f.jump")],
+        [["Enter"], t("selection.show")],
+        [["Space"], t("selection.start")],
+        [["F2"], t("library.rename")],
+        [["Del"], t("library.toTrash")],
+      ],
+    },
   ];
   const helpRow = (group: (typeof helpGroups)[number]): RowSpec => ({
-    words: [group.title, group.note, ...group.rows.flat().map((value) => value || t("settings.shortcutUnset"))],
+    words: [group.title, group.note, ...group.rows.flatMap(([keys, desc]) => [
+      desc,
+      ...(keys.length ? keys.map((key) => (typeof key === "string" ? key : key.word)) : [t("settings.shortcutUnset")]),
+    ])],
     render: (tag) => (
       <Block label={group.title} tag={tag}>
         <dl className={styles.helpList}>
-          {group.rows.map(([keys, desc]) => (
-            <div key={keys + desc} className={styles.helpRow}>
-              <dt>
-                {!keys
-                  ? <em>{t("settings.shortcutUnset")}</em>
-                  : /^[A-Za-z↑]/.test(keys) && keys !== "Markdown"
-                    ? <Keys keys={keys} />
-                    : <em>{keys}</em>}
-              </dt>
+          {group.rows.map(([keys, desc], i) => (
+            <div key={i} className={styles.helpRow}>
+              <dt>{keys.length ? <Keys keys={keys} /> : <em>{t("settings.shortcutUnset")}</em>}</dt>
               <dd>{desc}</dd>
             </div>
           ))}
@@ -789,20 +855,37 @@ export default function Settings() {
       render: (tag) => (
         <Block label={t("settings.theme")} hint={t("settings.themeHint")} tag={tag}>
           <div className={styles.skins} role="group" aria-label={t("settings.theme")}>
-            {SKINS.map((s) => (
-              <button
-                key={s.id}
-                type="button"
-                aria-pressed={settings.theme === s.id}
-                className={settings.theme === s.id ? styles.skinOn : ""}
-                onClick={() => update({ theme: s.id })}
-              >
-                <span className={styles.skinTile} style={{ background: s.bg }}>
-                  <span style={{ background: s.fg }} />
-                </span>
-                {t(s.label)}
-              </button>
-            ))}
+            {SKINS.map((s) => {
+              const on = settings.theme === s.id;
+              return (
+                <button
+                  key={s.id}
+                  type="button"
+                  aria-pressed={on}
+                  className={on ? styles.skinOn : ""}
+                  onClick={() => update({ theme: s.id })}
+                >
+                  {/* A drawing of the app built from that theme's own tokens. */}
+                  <span
+                    className={styles.preview}
+                    data-skin-preview={s.id}
+                    data-theme={s.id === "fluent" && settings.mode !== "system" ? settings.mode : undefined}
+                    aria-hidden="true"
+                  >
+                    <span className={styles.previewPanel}>
+                      <span className={styles.previewRow} />
+                      <span className={styles.previewRow} />
+                      <span className={styles.previewButton} />
+                    </span>
+                    <span className={styles.previewNote}><span /></span>
+                  </span>
+                  <span className={styles.skinName}>
+                    {t(s.label)}
+                    {on && <Icon name="check" size={16} />}
+                  </span>
+                </button>
+              );
+            })}
           </div>
         </Block>
       ),
@@ -887,14 +970,20 @@ export default function Settings() {
                   aria-label={t(c.name)}
                   aria-pressed={active}
                   className={active ? styles.noteSwatchOn : ""}
-                  style={{ background: notePaper(c.id) }}
+                  // The note's title bar as a band over its paper, like the note itself.
+                  style={{
+                    backgroundColor: notePaper(c.id),
+                    backgroundImage: `linear-gradient(${noteBar(c.id)}, ${noteBar(c.id)})`,
+                    backgroundSize: "100% 30%",
+                    backgroundRepeat: "no-repeat",
+                  }}
                   onClick={() => update({ defaultNoteColor: c.id })}
                 />
               );
             })}
           </div>
           <details className={styles.more}>
-            <summary>{t("settings.customColorMore")}</summary>
+            <summary><Icon name="chevronRight" size={14} />{t("settings.customColorMore")}</summary>
             <ColorPicker
               label={t("color.custom")}
               value={noteColorHex(settings.defaultNoteColor ?? "yellow")}
@@ -910,17 +999,32 @@ export default function Settings() {
       render: (tag) => (
         <Block label={t("settings.noteBgTitle")} hint={t("settings.noteBgHint")} tag={tag}>
           <div className={styles.rowControl}>
-            <button type="button" onClick={() => changeSettings(settingsApi.pickBackgrounds)}><IconLabel text={t("settings.noteBgAddFiles")} /></button>
-            <button type="button" onClick={() => changeSettings(settingsApi.backgroundFromClipboard)}><IconLabel text={t("settings.noteBgAddClipboard")} /></button>
+            <button type="button" className={styles.withIcon} onClick={() => changeSettings(settingsApi.pickBackgrounds)}>
+              <Icon name="plus" size={14} />{t("settings.noteBgAddFiles")}
+            </button>
+            <button type="button" className={styles.withIcon} onClick={() => changeSettings(settingsApi.backgroundFromClipboard)}>
+              <Icon name="paste" size={14} />{t("settings.noteBgAddClipboard")}
+            </button>
           </div>
           <div className={styles.bgSelection}>
             <p className={styles.desc}>{t("settings.noteBgSelectionHint")}</p>
             <span>{t("settings.noteBgSelectionCount", { n: backgroundChoices.length })}</span>
-            <button type="button" disabled={settingsBusy || !backgroundChoices.length} onClick={() => update({ clearDefaultNoteBg: true, defaultNoteBgChoices: [] })}>{t("selection.clear")}</button>
+            <button
+              type="button"
+              disabled={settingsBusy || !backgroundChoices.length}
+              onClick={() => {
+                // This button stays disabled once nothing is selected: focus moves to "No image".
+                noImageCard.current?.focus();
+                void update({ clearDefaultNoteBg: true, defaultNoteBgChoices: [] });
+              }}
+            >
+              {t("selection.clear")}
+            </button>
           </div>
           {backgroundChoices.length >= 64 && <p className={styles.desc}>{t("note.bg.selectionLimit")}</p>}
           <div className={styles.bgGallery} role="group" aria-label={t("settings.noteBg")}>
             <button
+              ref={noImageCard}
               type="button"
               aria-pressed={backgroundChoices.length === 0}
               className={`${styles.bgCard} ${backgroundChoices.length === 0 ? styles.bgCardOn : ""}`}
@@ -941,7 +1045,7 @@ export default function Settings() {
                     onClick={() => toggleBackgroundChoice(hash)}
                   >
                     <img src={blobUrl("thumb", hash)} alt="" draggable={false} />
-                    {active && <span className={styles.bgBadge}>✓ {t("settings.noteBgSelectedBadge")}</span>}
+                    {active && <span className={styles.bgBadge}><Icon name="check" size={12} />{t("settings.noteBgSelectedBadge")}</span>}
                   </button>
                   <button
                     type="button"
@@ -950,7 +1054,7 @@ export default function Settings() {
                     aria-label={`${t("common.remove")}: ${t("note.bg.savedItem", { n: index + 1 })}`}
                     onClick={() => changeSettings(() => settingsApi.removeBackground(hash))}
                   >
-                    ✕
+                    <Icon name="close" size={14} />
                   </button>
                 </div>
               );
@@ -979,7 +1083,7 @@ export default function Settings() {
       render: (tag) => (
         <Block label={t("settings.applyExisting")} hint={t("settings.applyExistingHint")} tag={tag}>
           {applyChoice ? (
-            <fieldset ref={applyPanel} className={styles.applyPanel} disabled={applyChoice.busy}>
+            <fieldset ref={applyPanel} data-own-focus className={styles.applyPanel} disabled={applyChoice.busy}>
               <legend>{t("settings.applyExistingPick")}</legend>
               {APPLY_PARTS.map((part) => (
                 <label key={part.id}>
@@ -1003,7 +1107,7 @@ export default function Settings() {
               </div>
             </fieldset>
           ) : (
-            <div className={styles.rowControl}>
+            <div className={styles.rowControl} data-own-focus>
               <button ref={applyTrigger} type="button" onClick={() => void openApplyChoice()}>{t("settings.applyExistingButton")}</button>
             </div>
           )}
@@ -1109,7 +1213,7 @@ export default function Settings() {
       words: [t("settings.retention"), t("settings.retentionHint")],
       render: (tag) => (
         <Row label={t("settings.retention")} hint={t("settings.retentionHint")} tag={tag}>
-          <select aria-label={t("settings.retention")} value={settings.retentionDays} onChange={(e) => update({ retentionDays: Number(e.target.value) })}>
+          <select aria-label={t("settings.retention")} value={settings.retentionDays} onChange={(e) => void changeLimit("retentionDays", Number(e.target.value))}>
             {RETENTION_DAYS.map((d) => (
               <option key={d} value={d}>{d === 0 ? t("settings.unlimited") : t("settings.days", { n: d })}</option>
             ))}
@@ -1121,7 +1225,7 @@ export default function Settings() {
       words: [t("settings.maxItems")],
       render: (tag) => (
         <Row label={t("settings.maxItems")} tag={tag}>
-          <select aria-label={t("settings.maxItems")} value={settings.maxItems} onChange={(e) => update({ maxItems: Number(e.target.value) })}>
+          <select aria-label={t("settings.maxItems")} value={settings.maxItems} onChange={(e) => void changeLimit("maxItems", Number(e.target.value))}>
             {MAX_ITEMS_OPTIONS.map((n) => (
               <option key={n} value={n}>{n === 0 ? t("settings.unlimited") : t("settings.items", { n: n.toLocaleString() })}</option>
             ))}
@@ -1248,27 +1352,26 @@ export default function Settings() {
       words: [t("settings.clearClips"), t("settings.clearClipsHint"), t("settings.clearUnpinned"), t("settings.clearAll"), t("settings.kw.clearClips")],
       render: (tag) => (
         <Row label={t("settings.clearClips")} hint={t("settings.clearClipsHint")} tag={tag}>
-          {confirmClear ? (
-            <span className={styles.confirm}>
-              {confirmClear === "all" ? t("settings.clearAllConfirm") : t("settings.clearUnpinnedConfirm")}
-              <button
-                type="button"
-                className={styles.danger}
-                onClick={() => perform(async () => {
-                  const n = await settingsApi.clipsClear(confirmClear === "all");
-                  setConfirmClear(null);
+          <button type="button" className={styles.dangerOutline} onClick={() => void askClear(false)}>{t("settings.clearUnpinned")}</button>
+          <button type="button" className={styles.dangerOutline} onClick={() => void askClear(true)}>{t("settings.clearAll")}</button>
+          {confirmClear && (
+            <ConfirmDialog
+              title={t(confirmClear.all ? "settings.clearAllConfirm" : "settings.clearUnpinnedConfirm")}
+              message={confirmClear.message}
+              confirmLabel={t("common.delete")}
+              busy={settingsBusy}
+              onCancel={() => setConfirmClear(null)}
+              onConfirm={async () => {
+                // A second activation while the first runs must not close the dialog.
+                if (mutationActive.current) return;
+                await perform(async () => {
+                  const n = await settingsApi.clipsClear(confirmClear.all);
                   flash(t("settings.cleared", { n: n.toLocaleString() }));
-                })}
-              >
-                {t("common.delete")}
-              </button>
-              <button type="button" onClick={() => setConfirmClear(null)}>{t("common.cancel")}</button>
-            </span>
-          ) : (
-            <>
-              <button type="button" className={styles.dangerOutline} onClick={() => setConfirmClear("unpinned")}>{t("settings.clearUnpinned")}</button>
-              <button type="button" className={styles.dangerOutline} onClick={() => setConfirmClear("all")}>{t("settings.clearAll")}</button>
-            </>
+                });
+                // Closed after the save (or its error), when the opening button can take focus back.
+                setConfirmClear(null);
+              }}
+            />
           )}
         </Row>
       ),
@@ -1324,25 +1427,30 @@ export default function Settings() {
               <li key={b.name}>
                 <span>
                   {new Date(b.modifiedMs).toLocaleString(settings.resolvedLanguage)}
-                  <small> · {(b.size / 1024).toFixed(0)} KB{b.name.includes("before-restore") ? t("settings.beforeRestore") : ""}</small>
+                  <small> · {byteSize(b.size)}{b.name.includes("before-restore") ? t("settings.beforeRestore") : ""}</small>
                 </span>
-                {confirmRestore === b.name ? (
-                  <span className={styles.confirm}>
-                    {t("settings.restoreConfirm")}
-                    <button type="button" className={styles.danger} onClick={() => settingsApi.restore(b.name).catch((e) => flash(errorText(e)))}>
-                      {t("settings.restoreButton")}
-                    </button>
-                    <button type="button" onClick={() => setConfirmRestore(null)}>{t("common.cancel")}</button>
-                  </span>
-                ) : (
-                  <button type="button" onClick={() => setConfirmRestore(b.name)}>{t("settings.restoreButton")}</button>
-                )}
+                <button type="button" onClick={() => setConfirmRestore(b.name)}>{t("settings.restoreButton")}</button>
               </li>
             ))}
           </ul>
           <button type="button" onClick={() => settingsApi.restore().catch((e) => flash(errorText(e)))}>
             {t("settings.restoreFromFile")}
           </button>
+          {confirmRestore && (
+            <ConfirmDialog
+              title={t("settings.restoreConfirm")}
+              message={t("settings.restoreHint")}
+              confirmLabel={t("settings.restoreButton")}
+              busy={settingsBusy}
+              onCancel={() => setConfirmRestore(null)}
+              onConfirm={async () => {
+                if (mutationActive.current) return;
+                // The app restarts on success; it returns only when declined or failed.
+                await perform(async () => { await settingsApi.restore(confirmRestore); });
+                setConfirmRestore(null);
+              }}
+            />
+          )}
         </Block>
       ),
     },
@@ -1407,6 +1515,7 @@ export default function Settings() {
     helpGlobal: helpRow(helpGroups[0]),
     helpFlyout: helpRow(helpGroups[1]),
     helpNotes: helpRow(helpGroups[2]),
+    helpLibrary: helpRow(helpGroups[3]),
     update: {
       words: [
         t("settings.update"),
@@ -1533,14 +1642,6 @@ export default function Settings() {
             <Group key={group.rows[0]} caption={group.caption && t(group.caption)}>{card(ids)}</Group>
           );
         })}
-        {section === "shortcuts" && (Object.keys(SHORTCUT_LABELS) as ShortcutAction[]).map((action) => {
-          const conflict = shortcutConflict(shortcuts[action]);
-          return conflict && (
-            <p key={action} className={styles.conflict} role="note">
-              ⚠ {acceleratorLabels(shortcuts[action]).join("+")} · {t(SHORTCUT_LABELS[action])}: {t(conflict)}
-            </p>
-          );
-        })}
         {advanced.length > 0 && (
           <details
             className={styles.advanced}
@@ -1550,7 +1651,7 @@ export default function Settings() {
               setAdvancedOpen((current) => (Boolean(current[section]) === open ? current : { ...current, [section]: open }));
             }}
           >
-            <summary><Icon kind="chevron" size={14} />{t("settings.advanced", { n: advanced.length })}</summary>
+            <summary><Icon name="chevronRight" size={14} />{t("settings.advanced", { n: advanced.length })}</summary>
             {/* Mounted on demand: the storage row measures the disk as soon as it exists. */}
             {advancedOpen[section] && card(advanced)}
           </details>
@@ -1574,7 +1675,7 @@ export default function Settings() {
     const count = found.reduce((sum, entry) => sum + entry.ids.length, 0);
     if (count === 0) return (
       <div className={styles.empty}>
-        <Icon kind="search" size={24} />
+        <Icon name="search" size={24} />
         <h2>{t("settings.searchEmpty", { q: query.trim() })}</h2>
         <p>{t("settings.searchEmptyHint")}</p>
       </div>
@@ -1600,12 +1701,14 @@ export default function Settings() {
             title={t("settings.pill.title")}
             onClick={() => goTo("clipboard")}
           >
-            <span aria-hidden="true">{captureState === "on" ? "●" : captureState === "paused" ? "‖" : "!"}</span>
+            {captureState === "on"
+              ? <span className={styles.pillDot} aria-hidden="true" />
+              : <Icon name={captureState === "paused" ? "pause" : "warning"} size={12} />}
             {t(captureState === "on" ? "settings.pill.on" : captureState === "paused" ? "settings.pill.paused" : "settings.pill.stopped")}
           </button>
         </div>
         <div className={styles.search} onClick={(e) => { if (e.target === e.currentTarget) searchInput.current?.focus(); }}>
-          <Icon kind="search" size={15} />
+          <Icon name="search" size={15} />
           <input
             ref={searchInput}
             type="search"
@@ -1627,7 +1730,7 @@ export default function Settings() {
               aria-label={t("settings.searchClear")}
               onClick={() => { setQuery(""); searchInput.current?.focus(); }}
             >
-              <Icon kind="close" size={13} />
+              <Icon name="close" size={13} />
             </button>
           )}
         </div>
@@ -1636,7 +1739,7 @@ export default function Settings() {
             const current = !needle && section === s.id;
             return (
               <button key={s.id} type="button" aria-current={current ? "page" : undefined} className={current ? styles.navOn : ""} onClick={() => goTo(s.id)}>
-                <Icon kind={s.icon} />{t(s.label)}
+                <span className={styles.navIcon}><Icon name={s.icon} /></span>{t(s.label)}
               </button>
             );
           })}
@@ -1645,7 +1748,7 @@ export default function Settings() {
           {!saved && <span className={styles.footHint}>{t("settings.saveHint")}</span>}
           {/* The standing hint is not announced again after every save; only "saved" is. */}
           <span className={styles.footSaved} aria-live="polite">
-            {saved && <><Icon kind="check" size={13} />{t("settings.saved")}</>}
+            {saved && <><Icon name="check" size={13} />{t("settings.saved")}</>}
           </span>
           <span className={styles.version}>v{info.version}</span>
         </div>
@@ -1657,6 +1760,20 @@ export default function Settings() {
         </fieldset>
         {notice && <div className={styles.notice} role="status">{notice}</div>}
       </main>
+      {trim && (
+        <ConfirmDialog
+          title={t("settings.trimTitle")}
+          message={trim.message}
+          confirmLabel={t("settings.trimConfirm")}
+          busy={settingsBusy}
+          onCancel={() => setTrim(null)}
+          onConfirm={async () => {
+            if (mutationActive.current) return;
+            await update(trim.patch);
+            setTrim(null);
+          }}
+        />
+      )}
     </div>
   );
 }

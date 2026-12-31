@@ -10,12 +10,7 @@
   position: relative;
   overflow: hidden;
   container-type: size;
-  /* Paper is light in every theme except Terminal Neon; native checkboxes follow the paper. */
-  color-scheme: light;
 }
-:global(:root[data-skin="neon"]) .note { color-scheme: dark; }
-/* Menus and popups are always white sheets, whatever the paper. */
-.menu, .popup { color-scheme: light; --danger-text: #b42318; }
 
 .bar {
   height: 32px;
@@ -40,7 +35,7 @@
   min-width: 44px;
   margin-left: 3px;
   overflow: hidden;
-  border-radius: 4px;
+  border-radius: var(--radius-btn);
 }
 .titleBox::after {
   content: attr(data-value);
@@ -68,7 +63,9 @@
   font-weight: 600;
   color: var(--note-bar-text, #000);
   padding: 2px 4px;
-  border-radius: 4px;
+  border-radius: var(--radius-btn);
+  /* A long title ends in "…" while the field is not being typed in; the bar keeps its buttons. */
+  text-overflow: ellipsis;
 }
 /* Clearly not a real title (PRD-0.2 D-18). */
 .title::placeholder { color: var(--note-bar-text, #000); opacity: 1; font-weight: 400; }
@@ -82,7 +79,7 @@
   min-width: 24px;
   height: 24px;
   border: 0;
-  border-radius: 4px;
+  border-radius: var(--radius-btn);
   background: transparent;
   color: inherit;
   font-size: 13px;
@@ -114,13 +111,12 @@
   height: 20px;
   margin-right: 6px;
   padding: 0 7px 0 5px;
-  border-radius: 10px;
+  border-radius: 999px;
   background: var(--note-active, rgba(0, 0, 0, 0.1));
   font-size: 11px;
   white-space: nowrap;
 }
 .chip > * { pointer-events: none; }
-.chip svg { width: 13px; height: 13px; }
 /* Narrow notes (or large text) keep the icons and drop the words. */
 @container (max-width: 300px) {
   .chip { padding: 0 4px; margin-right: 4px; }
@@ -140,6 +136,11 @@
    of the window. */
 @container (max-width: 210px) {
   .titleBox { min-width: 24px; }
+}
+/* The field's padding would take the room of a title character here. */
+@container (max-width: 180px) {
+  .titleBox { margin-left: 1px; }
+  .title { padding-inline: 2px; }
 }
 /* The smallest note at the largest text has no room for the chip; the Settings popup shows
    the same state. */
@@ -163,9 +164,13 @@
   background: transparent;
   border-bottom-color: transparent;
 }
-:global(:root[data-note-title-always-visible]) .note.inactive:not(:hover):not(:focus-within) .bar > :not(.titleBox) {
-  opacity: 0;
-  pointer-events: none;
+/* The hidden controls give their room to the title; the bar itself still drags the note. */
+:global(:root[data-note-title-always-visible]) .note.inactive:not(:hover):not(:focus-within) .bar > :not(.titleBox, .spacer) {
+  display: none;
+}
+:global(:root[data-note-title-always-visible]) .note.inactive:not(:hover):not(:focus-within) .spacer {
+  flex-basis: 8px;
+  min-width: 8px;
 }
 :global(:root[data-note-title-always-visible]) .note.inactive:not(:hover):not(:focus-within) .title {
   background: var(--note-bar);
@@ -177,6 +182,8 @@
 .locked .title { pointer-events: none; }
 .locked .titleBox[data-empty] .title { background: transparent; }
 .locked .bar > button.lock { margin-right: 0; }
+/* The strip is gone, so the padlock sits on the paper and takes its ink. */
+.locked:not(.transparent) .bar > button.lock { color: var(--note-text); }
 .note.locked .bar {
   background: transparent;
   border-bottom-color: transparent;
@@ -195,10 +202,7 @@
   max-height: calc(100% - 40px);
   overflow-y: auto;
   overscroll-behavior: contain;
-  background: #fff;
-  color: #1b1b1f;
-  border: 1px solid rgba(0, 0, 0, 0.1);
-  border-radius: 8px;
+  border-radius: var(--radius-card);
   box-shadow: 0 8px 24px rgba(0, 0, 0, 0.18);
   padding: 6px;
   display: flex;
@@ -212,20 +216,34 @@
   font: inherit;
   font-size: 13px;
   padding: 7px 8px;
-  border-radius: 4px;
+  border-radius: var(--radius-btn);
   cursor: pointer;
 }
-.mi:hover { background: rgba(0, 0, 0, 0.05); }
-.danger { color: #c62828; font-weight: 600; }
+.mi:hover { background: var(--hover); }
+/* Menus and popups follow the app's theme, not the paper. */
+.menu, .popup { background: var(--panel-solid); color: var(--text); border: 1px solid var(--line); }
+.menu button:focus-visible, .popup button:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 
 .body {
   flex: 1;
   overflow-y: auto;
   padding: 8px 16px 12px;
   line-height: 1.6;
+  /* Paper is light in every theme except Terminal Neon; native checkboxes follow the paper. */
+  color-scheme: light;
+  /* A bigger size on the changed line must not scroll it away to hold a later line still. */
+  overflow-anchor: none;
 }
-.body::-webkit-scrollbar { width: 6px; }
-.body::-webkit-scrollbar-thumb { background: rgba(0, 0, 0, 0.15); border-radius: 3px; }
+:global(:root[data-skin="neon"]) .body { color-scheme: dark; }
+/* The note's own scroll areas, as strong as the shared ones but mixed from the paper's ink. */
+.body::-webkit-scrollbar, .items::-webkit-scrollbar { width: 6px; }
+.body::-webkit-scrollbar-thumb, .items::-webkit-scrollbar-thumb { border-width: 1px; }
+.body::-webkit-scrollbar-thumb, .items::-webkit-scrollbar-thumb, .toolbarControls::-webkit-scrollbar-thumb {
+  background-color: color-mix(in srgb, var(--note-text) 50%, transparent);
+}
+.body::-webkit-scrollbar-thumb:hover, .items::-webkit-scrollbar-thumb:hover, .toolbarControls::-webkit-scrollbar-thumb:hover {
+  background-color: color-mix(in srgb, var(--note-text) 70%, transparent);
+}
 
 .body :global(.ProseMirror) { outline: none; min-height: 100%; }
 .body :global(.ProseMirror p) { margin: 0; }
@@ -237,37 +255,38 @@
 .body :global(.ProseMirror ul[data-type="taskList"]) { list-style: none; padding-left: 2px; }
 .body :global(.ProseMirror ul[data-type="taskList"] li) { display: flex; gap: 8px; align-items: flex-start; }
 .body :global(.ProseMirror ul[data-type="taskList"] li > label) { flex: none; margin-top: 2px; }
-.body :global(.ProseMirror ul[data-type="taskList"] li > div) { flex: 1; }
+/* min-width: a long address wraps inside the task instead of widening the note. */
+.body :global(.ProseMirror ul[data-type="taskList"] li > div) { flex: 1; min-width: 0; }
 .body :global(.ProseMirror ul[data-type="taskList"] li[data-checked="true"] > div) { color: var(--note-muted); text-decoration: line-through; }
-.body :global(.ProseMirror input[type="checkbox"]) { width: 15px; height: 15px; accent-color: var(--accent); cursor: pointer; }
-.body :global(.ProseMirror mark) { background: #fff176; padding: 0 1px; border-radius: 2px; }
+.body :global(.ProseMirror input[type="checkbox"]) { width: 15px; height: 15px; accent-color: var(--note-accent); cursor: pointer; }
+.body :global(.ProseMirror mark) { background: #fff176; padding: 0 1px; border-radius: var(--radius-sm); }
 /* Keep the browser's dark default highlight ink, while respecting an explicit
    text colour on TipTap's outer text-style span. */
 .body :global(.ProseMirror span[style^="color:"] mark),
 .body :global(.ProseMirror span[style*="; color:"] mark),
 .body :global(.ProseMirror span[style*=";color:"] mark) { color: inherit; }
-.body :global(.ProseMirror img) { max-width: 100%; border-radius: 6px; display: block; margin: 4px 0; }
-.body :global(.ProseMirror img.ProseMirror-selectednode) { outline: 2px solid var(--accent); }
+.body :global(.ProseMirror img) { max-width: 100%; border-radius: var(--radius-btn); display: block; margin: 4px 0; }
+.body :global(.ProseMirror img.ProseMirror-selectednode) { outline: 2px solid var(--note-accent); }
 .body :global(.ProseMirror pre) {
   background: var(--note-code-bg, rgba(0, 0, 0, 0.06));
-  border-radius: 6px;
+  border-radius: var(--radius-btn);
   padding: 6px 8px;
   font-family: var(--font-mono);
   font-size: 12px;
   white-space: pre-wrap;
 }
-.body :global(.ProseMirror code) { font-family: var(--font-mono); font-size: 12px; background: var(--note-code-bg, rgba(0, 0, 0, 0.06)); padding: 0 3px; border-radius: 3px; }
+.body :global(.ProseMirror code) { font-family: var(--font-mono); font-size: 12px; background: var(--note-code-bg, rgba(0, 0, 0, 0.06)); padding: 0 3px; border-radius: var(--radius-sm); }
 .body :global(.ProseMirror a) { color: var(--note-link); }
 .body :global(.ProseMirror blockquote) { border-left: 3px solid rgba(0, 0, 0, 0.2); padding-left: 8px; color: var(--note-muted); }
 
-/* Formatting toolbar: shown while hovering or editing. Otherwise it takes no room, so the text
-   runs to the bottom edge; when it appears only the lower end of the text area gives way and
-   the lines above stay where they are. It sits above the shelf, which therefore never moves. */
+/* Formatting toolbar: shown while hovering or editing (low notes: only while the text is
+   edited). Otherwise it takes no room, so the text runs to the bottom edge; when it appears
+   only the lower end of the text area gives way and the lines above stay where they are. It
+   sits above the shelf, which therefore never moves. */
 .toolbar {
   flex: none;
   display: flex;
   align-items: center;
-  gap: 1px;
   /* The 28px targets replace padding, keeping a single row 29px tall. */
   padding: 0 3px;
   border-top: 1px solid rgba(0, 0, 0, 0.07);
@@ -276,79 +295,79 @@
   position: absolute;
   inset: auto 0 0;
   pointer-events: none;
-  /* Narrow notes wrap the toolbar onto more rows instead of hiding buttons. */
-  flex-wrap: wrap;
-  row-gap: 2px;
 }
-.toolbarControls { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 0; min-width: 0; width: 100%; }
+/* One row that never wraps into the text: a narrow note scrolls it sideways. */
+.toolbarControls { display: flex; align-items: center; min-width: 0; width: 100%; overflow-x: auto; }
+.toolbarControls > * { flex-shrink: 0; }
 .note:hover .toolbar,
 .note:focus-within .toolbar,
 .note .toolbarPinned { position: relative; opacity: 1; pointer-events: auto; transition: opacity 0.12s; }
-.toolbar button {
-  min-width: 21px;
-  height: 22px;
+.toolbarControls > button {
+  min-width: 28px;
+  height: 28px;
   padding: 0 2px;
   border: 0;
-  border-radius: 4px;
+  border-radius: var(--radius-btn);
   background: transparent;
   font-size: 12px;
   cursor: pointer;
   color: var(--note-text);
+  scroll-margin-inline: 1px;
 }
-.toolbarControls > button { min-width: 28px; height: 28px; scroll-margin-inline: 1px; }
 /* Keep the focus outline inside the target at the window and scroll edges. */
 .toolbarControls > button:focus-visible { outline-offset: -2px; }
 .toolbarControls > button:hover { background: var(--note-hover, rgba(0, 0, 0, 0.08)); }
-.toolbarControls > button.on { background: var(--note-active, rgba(0, 0, 0, 0.14)); }
+/* The ring carries the pressed state: the fill alone is too faint, and invisible on dark paper. */
+.toolbarControls > button.on { background: var(--note-active, rgba(0, 0, 0, 0.14)); box-shadow: inset 0 0 0 1px color-mix(in srgb, currentColor 65%, transparent); }
 .sep { width: 1px; height: 14px; background: rgba(0, 0, 0, 0.12); }
 .aa { font-weight: 700; text-decoration: underline 2px #d93025; }
 .colors { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
-.popup .dot { min-width: 0; width: 18px; height: 18px; border-radius: 50%; padding: 0; box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.2); }
+.popupHead { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 4px 8px; margin-bottom: 6px; }
+.popupName { font-size: 12px; font-weight: 600; }
+.popup .dot { width: 18px; height: 18px; border: 0; border-radius: 50%; padding: 0; box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--sub) 70%, transparent); cursor: pointer; }
+.popup .dot:focus-visible, .popup .dotClear:focus-visible { outline-offset: 2px; }
 /* "No colour" reads as a swatch of its own: same circle, struck through. */
 .popup .dotClear {
-  min-width: 0; width: 18px; height: 18px; padding: 0; border-radius: 50%;
+  width: 18px; height: 18px; border: 0; padding: 0; border-radius: 50%;
   background: linear-gradient(135deg, transparent 45%, #d93025 45% 55%, transparent 55%), #fff;
   box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.35);
-  font-size: 0; color: transparent;
-}
-
-
-.toolbar .dropBtn { display: inline-flex; align-items: center; justify-content: center; gap: 1px; padding: 0 3px; min-width: 28px; font-size: 12px; }
-.highlightBtn {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  width: 100%;
-  margin-bottom: 8px;
-  padding: 5px 6px;
-  border: 0;
-  border-radius: 4px;
-  background: transparent;
-  color: #1b1b1f;
-  font: inherit;
-  font-size: 13px;
   cursor: pointer;
 }
-.highlightBtn:hover { background: rgba(0, 0, 0, 0.06); }
-.hlSwatch { width: 16px; height: 12px; border-radius: 2px; background: #fff176; border: 1px solid rgba(0, 0, 0, 0.15); }
-.caret { font-size: 8px; opacity: 0.6; }
+
+/* An icon or sample beside its chevron, inside one 28px target. */
+.toolbarControls > button.dropBtn { display: inline-flex; align-items: center; justify-content: center; padding: 0; }
+.dropBtn > [data-icon="chevronDown"] { opacity: 0.7; }
+.highlightBtn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 24px;
+  padding: 0 8px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-btn);
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+.highlightBtn:hover { background: var(--hover); }
+.highlightBtn[aria-pressed="true"] { background: var(--accent-soft); font-weight: 600; }
+.hlSwatch { width: 16px; height: 12px; border-radius: var(--radius-sm); background: #fff176; border: 1px solid rgba(0, 0, 0, 0.15); }
 
 .popup {
-  --note-text: #1b1b1f;
   position: absolute;
   bottom: calc(100% + 4px);
   right: 6px;
   z-index: 10;
-  background: #fff;
-  color: #1b1b1f;
-  border: 1px solid rgba(0, 0, 0, 0.1);
-  border-radius: 8px;
+  border-radius: var(--radius-card);
   box-shadow: 0 8px 24px rgba(0, 0, 0, 0.18);
   padding: 8px;
   font-family: var(--font);
   max-width: calc(100% - 12px);
 }
-.colorPopup { width: 252px; overflow-y: auto; overscroll-behavior: contain; }
+/* Wide enough for every swatch in one row, 24px apart, on the default note. */
+.colorPopup { right: 2px; width: 254px; max-width: calc(100% - 4px); overflow-y: auto; overscroll-behavior: contain; }
 .list {
   display: flex;
   flex-direction: column;
@@ -359,16 +378,16 @@
   overscroll-behavior: contain;
 }
 .sizeList { width: 120px; }
-.list::-webkit-scrollbar { width: 8px; }
-.list::-webkit-scrollbar-track { background: transparent; margin: 6px 0; }
-.list::-webkit-scrollbar-thumb {
-  background: rgba(0, 0, 0, 0.16);
-  border-radius: 8px;
-  border: 2px solid transparent;
-  background-clip: padding-box;
+/* The bullets/numbers menu is as wide as its longest label, one line each. */
+.listMenu { width: max-content; white-space: nowrap; }
+/* The smallest note at large text: a tighter menu keeps each label on one line inside it. */
+@container (max-width: 160px) {
+  .list.listMenu { right: 2px; max-width: calc(100% - 4px); padding: 2px; }
+  .list.listMenu button { gap: 4px; padding: 0 4px 0 2px; }
+  .listMenu .check { width: 12px; }
+  .listMenu button > svg { width: 14px; height: 14px; }
 }
-.list::-webkit-scrollbar-thumb:hover { background-color: rgba(0, 0, 0, 0.3); }
-.list::-webkit-scrollbar-button { display: none; height: 0; }
+.list::-webkit-scrollbar-track { margin: 6px 0; }
 .list button {
   display: flex;
   align-items: center;
@@ -377,16 +396,19 @@
   min-height: 28px;
   padding: 0 8px 0 4px;
   border: 0;
-  border-radius: 4px;
+  border-radius: var(--radius-btn);
   background: transparent;
-  color: #1b1b1f;
-  font-size: 14px;
+  color: inherit;
+  font-family: inherit;
+  font-size: 13px;
   text-align: left;
   cursor: pointer;
 }
-.list button:hover { background: rgba(0, 0, 0, 0.06); }
-.list button.optOn { background: #e5edff; color: #183d8c; font-weight: 600; }
-.check { width: 14px; flex: none; font-size: 12px; text-align: center; }
+.list button:hover { background: var(--hover); }
+.list button.optOn { background: var(--accent-soft); font-weight: 600; }
+/* The tick's column stays reserved, so choosing never shifts the labels. */
+.check { display: grid; place-items: center; width: 14px; flex: none; }
+.check svg { stroke-width: 3; }
 
 /* ---- Background image ("메모 꾸미기") ---- */
 .bgLayer { position: absolute; inset: 0; z-index: 0; overflow: hidden; pointer-events: none; }
@@ -404,6 +426,8 @@
 .note > .bar,
 .note > .body { position: relative; z-index: 1; }
 .note > .toolbar { z-index: 1; }
+/* An open menu may take the whole note: above the shelf and any message. */
+.note > .toolbarPinned { z-index: 3; }
 .hasBg .bar {
   background: color-mix(in srgb, var(--note-bar) 82%, transparent);
   backdrop-filter: blur(10px);
@@ -412,6 +436,9 @@
   background: var(--note-bg);
   backdrop-filter: blur(10px);
 }
+/* Over a background image the shelf's icons and names sit on paper. */
+.hasBg .item, .hasBg .itemAdd { background: var(--note-bg); }
+.hasBg .item:hover, .hasBg .item:focus-visible, .hasBg .itemAdd:hover { background: color-mix(in srgb, var(--note-bg) 90%, var(--note-text)); }
 /* A soft halo in the paper colour keeps text legible over busy parts of the image. */
 .hasBg .body :global(.ProseMirror) {
   text-shadow: 0 0 1px var(--note-bg), 0 0 4px var(--note-bg), 0 0 10px var(--note-bg);
@@ -420,8 +447,8 @@
 .hasBg .body :global(.ProseMirror img) { text-shadow: none; box-shadow: 0 1px 6px rgba(0, 0, 0, 0.18); }
 
 .menu { max-height: calc(100% - 42px); overflow-y: auto; overscroll-behavior: contain; }
-.mi { color: #1b1b1f; }
-.mi.danger { color: #c62828; }
+.mi { color: inherit; }
+.mi.danger { color: var(--danger-text); font-weight: 600; }
 .mi:disabled { opacity: 0.5; cursor: default; }
 .imgMenu { right: auto; width: 210px; z-index: 20; }
 
@@ -441,16 +468,16 @@
   flex: none;
   position: relative;
   z-index: 1;
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(62px, 1fr));
-  gap: 2px;
   max-height: 46%;
   overflow-y: auto;
+  /* File names keep the app's font: they are not handwriting. */
+  font-family: var(--font);
   padding: 4px 8px 6px;
   border-top: 1px solid rgba(0, 0, 0, 0.07);
 }
-.items::-webkit-scrollbar { width: 6px; }
-.items::-webkit-scrollbar-thumb { background: rgba(0, 0, 0, 0.15); border-radius: 3px; }
+.itemList { display: grid; grid-template-columns: repeat(auto-fill, minmax(62px, 1fr)); gap: 2px; }
+/* The add control belongs to the compact row only. */
+.itemAdd { display: none; }
 .item {
   display: flex;
   flex-direction: column;
@@ -459,7 +486,7 @@
   min-width: 0;
   padding: 5px 2px 4px;
   border: 0;
-  border-radius: 6px;
+  border-radius: var(--radius-btn);
   background: transparent;
   color: inherit;
   font: inherit;
@@ -467,10 +494,13 @@
   line-height: 1.25;
   cursor: pointer;
 }
-.item:hover, .item:focus-visible { background: var(--note-active, rgba(0, 0, 0, 0.08)); }
-.item:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.item:hover, .item:focus-visible, .itemAdd:hover { background: var(--note-active, rgba(0, 0, 0, 0.08)); }
+.item:focus-visible, .itemAdd:focus-visible { outline: 2px solid var(--note-accent); outline-offset: -2px; }
+.itemArt { position: relative; display: flex; flex: none; }
 .item img, .itemGlyph { width: 32px; height: 32px; flex: none; -webkit-user-drag: none; }
-.itemGlyph { display: grid; place-items: center; font-size: 22px; line-height: 1; }
+.itemGlyph { display: grid; place-items: center; color: var(--note-muted); }
+/* A missing target keeps its mark in the compact row too, where no struck-through name shows. */
+.itemWarn { position: absolute; right: -3px; bottom: -2px; padding: 1px; border-radius: 50%; background: var(--note-bg); color: var(--note-text); }
 .itemLabel {
   max-width: 100%;
   display: -webkit-box;
@@ -483,7 +513,7 @@
 .itemMissing img, .itemMissing .itemGlyph { opacity: 0.4; filter: grayscale(1); }
 .itemMissing .itemLabel { text-decoration: line-through; color: var(--note-muted); }
 .itemDragging { opacity: 0.4; }
-.itemTarget { box-shadow: inset 2px 0 0 var(--accent); }
+.itemTarget { box-shadow: inset 2px 0 0 var(--note-accent); }
 /* Shown only while files are dragged over the note. */
 .itemsDrop {
   flex: none;
@@ -491,25 +521,88 @@
   z-index: 1;
   margin: 0 8px 6px;
   padding: 10px 8px;
-  border: 2px dashed color-mix(in srgb, var(--accent) 60%, transparent);
-  border-radius: 8px;
+  border: 2px dashed color-mix(in srgb, var(--note-accent) 60%, transparent);
+  border-radius: var(--radius-card);
   background: var(--note-bg);
   font-size: 12px;
   text-align: center;
 }
-.itemsDropOver { border-style: solid; background: color-mix(in srgb, var(--accent) 14%, var(--note-bg)); }
+.itemsDropOver { border-style: solid; background: color-mix(in srgb, var(--note-accent) 14%, var(--note-bg)); }
 .itemMenu { right: auto; width: 170px; z-index: 20; }
 .transparent .items { border-color: transparent; }
-.transparent .item { background: var(--note-bar); }
-.saveError { position: relative; z-index: 2; display: flex; flex: 0 1 auto; max-height: 45%; overflow-y: auto; flex-wrap: wrap; gap: 6px; padding: 6px 8px; background: #fff1f0; color: #8b1515; font-size: 12px; }
-.saveError span { flex: 1 1 100%; overflow-wrap: anywhere; }
-.saveError button { border: 1px solid currentColor; background: #fff; color: inherit; font: inherit; border-radius: 3px; padding: 2px 6px; cursor: pointer; }
-.saveError button:hover { background: #ffe3e0; }
+.transparent .item, .transparent .itemAdd { background: var(--note-bar); }
+
+/* A failed save or action. A light sheet on every paper: the message scrolls, the buttons stay. */
+.alert {
+  --danger-text: #b42318;
+  position: relative;
+  z-index: 2;
+  display: flex;
+  flex: 0 1 auto;
+  flex-direction: column;
+  min-height: 0;
+  max-height: 60%;
+  background: color-mix(in srgb, var(--danger-text) 8%, #fff);
+  color: var(--danger-text);
+  color-scheme: light;
+  font-family: var(--font);
+  font-size: 12px;
+  line-height: 1.4;
+}
+.alertText { min-height: 0; overflow-y: auto; padding: 6px 8px 0; overflow-wrap: anywhere; user-select: text; }
+.alertText::-webkit-scrollbar-thumb { background-color: color-mix(in srgb, var(--danger-text) 50%, transparent); }
+.alertActions { display: flex; flex: none; flex-wrap: wrap; gap: 4px 6px; padding: 4px 8px 6px; }
+.alertActions button {
+  min-height: 24px;
+  padding: 0 8px;
+  border: 1px solid currentColor;
+  border-radius: var(--radius-btn);
+  background: #fff;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+.alertActions button:hover { background: color-mix(in srgb, var(--danger-text) 12%, #fff); }
+.alertActions button.primary { background: var(--danger-text); border-color: var(--danger-text); color: #fff; }
+.alertActions button.primary:hover { background: color-mix(in srgb, var(--danger-text) 85%, #000); }
 .saveState { position: relative; z-index: 2; padding: 2px 8px; color: var(--note-text); background: var(--note-bg); font-size: 11px; }
+.lockHint { position: relative; z-index: 2; height: 0; }
+.lockHint > .saveState { position: absolute; inset: 0 0 auto; padding-bottom: 4px; border-bottom: 1px solid color-mix(in srgb, var(--note-text) 20%, transparent); }
+
+/* ---- Small notes: the lines being written come first ---- */
+@container (max-height: 200px) {
+  /* The toolbar takes room only while the text is edited; hovering leaves the lines alone. */
+  .note:not(:has(.body :focus, .toolbar :focus)) .toolbar:not(.toolbarPinned) { position: absolute; opacity: 0; pointer-events: none; }
+  /* A failed save or action takes the room of the tools, so its text and buttons fit. */
+  .note:has(> .alert) :is(.toolbar, .items) { display: none; }
+  /* The shelf is one row of icons; each name stays in its tooltip and accessible name. */
+  .items { display: flex; align-items: center; gap: 2px; max-height: none; overflow: auto hidden; padding: 2px 6px; scrollbar-width: none; }
+  .itemList { display: flex; flex: none; }
+  .item { padding: 2px; }
+  .item img, .itemGlyph { width: 24px; height: 24px; }
+  .itemGlyph svg { width: 24px; height: 24px; }
+  .itemLabel { display: none; }
+  .itemAdd { display: grid; flex: none; place-items: center; width: 28px; height: 28px; border: 0; border-radius: var(--radius-btn); background: transparent; color: inherit; cursor: pointer; }
+}
 
 @container (max-height: 180px) {
-  /* Keep a complete editing line even at the minimum window and 20px UI text. */
   .body { padding-top: 4px; padding-bottom: 4px; }
-  .toolbarControls { flex-wrap: nowrap; overflow-x: auto; }
-  .toolbarControls > * { flex-shrink: 0; }
+  .alertText { padding-top: 2px; }
+  .alertActions { gap: 2px 6px; padding: 2px 8px 4px; }
+}
+
+@container (max-height: 160px) {
+  .note:has(.body :focus, .toolbar :focus) .items { display: none; }
+}
+
+/* The smallest window at the largest text: two lines of the text still fit while it is edited. */
+@container (max-height: 110px) {
+  .body { padding-top: 0; padding-bottom: 0; line-height: 1.5; }
+  .toolbar { border-top: 0; }
+  /* A scrollbar would cost a third of a line here; the wheel and keyboard focus move the row. */
+  .toolbarControls { scrollbar-width: none; }
+  /* Two long buttons take the whole room under the bar, so neither wraps or falls off. */
+  .alert:has(button + button) { max-height: 100%; font-size: 11px; }
+  .alert:has(button + button) :is(.alertText, .alertActions) { padding-inline: 4px; }
+  .alert:has(button + button) button { padding: 0 4px; }
 }

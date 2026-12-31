@@ -1,11 +1,18 @@
 /*
  * Design themes from design/0x-*.html, applied with <html data-skin="...">.
  * Fluent (01) is the default token set in tokens.css. Each skin defines the full token set,
- * so it is independent of the OS light/dark preference.
+ * so it is independent of the OS light/dark preference. The theme picker reuses the same
+ * rules through `data-skin-preview` (tokens.css).
  */
 
+/* Latin letters of two themes' notes. They cover letters only (neon: no space either), so a
+   Korean, Japanese or Chinese line keeps its own digits, punctuation and word spacing. */
+@font-face { font-family: "Paper Latin"; src: local("Ink Free"), local("Segoe Print"); unicode-range: U+41-5A, U+61-7A, U+C0-24F; }
+@font-face { font-family: "Neon Latin"; src: local("Cascadia Code"), local("Consolas"); unicode-range: U+21-7E; }
+
 /* 02 · Paper Desk — analog paper, post-it notes, hard paper shadows */
-:root[data-skin="paper"] {
+:root[data-skin="paper"],
+[data-skin-preview="paper"] {
   --accent: #a43b29;
   --on-accent: #ffffff;
   --danger-text: #b42318;
@@ -27,10 +34,12 @@
   --radius-panel: 4px;
   --radius-card: 2px;
   --radius-btn: 3px;
+  --radius-sm: 2px;
   --shadow-panel: 5px 6px 0 rgba(0, 0, 0, 0.16);
   --shadow-card: 1px 2px 0 rgba(0, 0, 0, 0.08);
-  --font-note: "Ink Free", "Segoe Print", "Malgun Gothic", sans-serif;
+  --font-note: "Paper Latin", var(--font);
   --note-text: #2f2a24;
+  --note-accent: var(--accent);
   --note-yellow: #fdeb8b; --note-yellow-bar: #f5d94f;
   --note-blue: #c3e3ff;   --note-blue-bar: #a3d1fa;
   --note-pink: #ffc8dd;   --note-pink-bar: #ffadcc;
@@ -43,7 +52,8 @@
 }
 
 /* 03 · Terminal Neon — keyboard-first dark UI with neon accents */
-:root[data-skin="neon"] {
+:root[data-skin="neon"],
+[data-skin-preview="neon"] {
   --accent: #3df5a7;
   --on-accent: #11151d;
   --danger-text: #ff9b96;
@@ -67,8 +77,9 @@
   --radius-btn: 5px;
   --shadow-panel: 0 0 0 1px rgba(61, 245, 167, 0.12), 0 14px 34px rgba(0, 0, 0, 0.6);
   --shadow-card: none;
-  --font-note: "Cascadia Code", Consolas, "Malgun Gothic", monospace;
+  --font-note: "Neon Latin", var(--font);
   --note-text: #d7dce5;
+  --note-accent: var(--accent);
   --note-muted: #a1adbf;
   --note-link: #79baff;
   --note-yellow: #1d1b12; --note-yellow-bar: #ffc857;
@@ -83,7 +94,8 @@
 }
 
 /* 04 · Aurora Glass — aurora gradients with frosted-glass panels */
-:root[data-skin="aurora"] {
+:root[data-skin="aurora"],
+[data-skin-preview="aurora"] {
   --accent: #ffffff;
   --on-accent: #302350;
   --danger-text: #ff9b96;
@@ -109,9 +121,11 @@
   --radius-panel: 22px;
   --radius-card: 14px;
   --radius-btn: 10px;
+  --radius-sm: 6px;
   --shadow-panel: 0 18px 44px rgba(20, 10, 60, 0.45), inset 0 1px 0 rgba(255, 255, 255, 0.4);
   --shadow-card: inset 0 1px 0 rgba(255, 255, 255, 0.18);
   --note-text: #241b4a;
+  --note-accent: var(--note-text);
   --note-yellow: #fff4c2; --note-yellow-bar: #ffd36e;
   --note-blue: #dbeafe;   --note-blue-bar: #7fb2ff;
   --note-pink: #ffe0ef;   --note-pink-bar: #ff7eb3;
@@ -124,7 +138,8 @@
 }
 
 /* 05 · Bold Pop — neo-brutalism: thick black lines, hard shadows, primary colors */
-:root[data-skin="pop"] {
+:root[data-skin="pop"],
+[data-skin-preview="pop"] {
   --accent: #111111;
   --on-accent: #ffffff;
   --danger-text: #b42318;
@@ -142,14 +157,17 @@
   --hover: #fff3a6;
   --code-bg: #f1f1f1;
   --kbd-border: #111111;
-  --window-bg: radial-gradient(#d8cfbf 1.5px, transparent 1.5px) 0 0 / 22px 22px, #f4efe6;
+  --window-bg: radial-gradient(#e6dfd1 1.5px, transparent 1.5px) 0 0 / 22px 22px, #f4efe6;
   --border-w: 3px;
-  --radius-panel: 0;
-  --radius-card: 0;
-  --radius-btn: 0;
+  /* With a unit: these are also used inside calc(). */
+  --radius-panel: 0px;
+  --radius-card: 0px;
+  --radius-btn: 0px;
+  --radius-sm: 0px;
   --shadow-panel: 6px 6px 0 #111111;
   --shadow-card: 4px 4px 0 #111111;
   --note-text: #111111;
+  --note-accent: var(--accent);
   --note-bar-border: 3px solid #111111;
   --note-yellow: #ffe14d; --note-yellow-bar: #ffd21f;
   --note-blue: #5ce1e6;   --note-blue-bar: #2fd0d6;
@@ -160,7 +178,6 @@
   --warn-bg: rgba(255, 184, 0, 0.18);
   --warn-text: #7a4d00;
   color-scheme: light;
-  font-weight: 500;
 }
 
 /* Native <option> lists keep a readable light background in translucent / dark themes. */

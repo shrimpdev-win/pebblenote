@@ -67,8 +67,8 @@ test("default hides inactive titles; live setting keeps only the title without m
   const reads = await page.evaluate(() => (window as any).__mock.calls.filter((call: any) => ["note_get", "note_draft_get", "note_surface_ready"].includes(call.cmd)).length);
   await setAlways(page, true);
   await expect.poll(() => effectiveOpacity(title(page))).toBe(1);
-  await expect.poll(() => effectiveOpacity(pin(page))).toBe(0);
-  await expect(pin(page)).toHaveCSS("pointer-events", "none");
+  // The hidden controls take no room, so the title gets the bar.
+  await expect(pin(page)).toBeHidden();
   expect(await geometry(page)).toEqual(before);
   expect(await page.evaluate(() => (window as any).__mock.calls.filter((call: any) => ["note_get", "note_draft_get", "note_surface_ready"].includes(call.cmd)).length)).toBe(reads);
   await page.screenshot({ path: testInfo.outputPath("inactive-title-only.png"), omitBackground: true });
@@ -110,7 +110,7 @@ for (const theme of ["fluent", "paper", "neon", "aurora", "pop"]) {
         else await expect(image).toHaveCount(0);
         await inactive(page);
         await expect.poll(() => effectiveOpacity(title(page))).toBe(1);
-        await expect.poll(() => effectiveOpacity(pin(page))).toBe(0);
+        await expect(pin(page)).toBeHidden();
         // The existing bar transition lasts 150ms. Sample the final state,
         // without disabling animation or accepting a partially opaque strip.
         await expect(bar(page)).toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
@@ -129,7 +129,7 @@ for (const theme of ["fluent", "paper", "neon", "aurora", "pop"]) {
         await expect.poll(() => effectiveOpacity(pin(page))).toBe(1);
         await inactive(page);
         await expect.poll(() => (page.evaluate(() => (window as any).__mock.note.title))).toBe(text);
-        await expect.poll(() => effectiveOpacity(pin(page))).toBe(0);
+        await expect(pin(page)).toBeHidden();
         await expect.poll(() => effectiveOpacity(title(page))).toBe(1);
         if (fontSize === 20 && index === 3) await page.screenshot({ path: testInfo.outputPath(`${theme}-image-title-font20.png`), omitBackground: true });
       }
@@ -144,7 +144,7 @@ test("new empty note and reopened saved note read the persisted title preference
   await inactive(page);
   await expect(title(page)).toHaveValue("");
   await expect.poll(() => effectiveOpacity(title(page))).toBe(1);
-  await expect.poll(() => effectiveOpacity(pin(page))).toBe(0);
+  await expect(pin(page)).toBeHidden();
   await openApp(page, "note-1", { settings: { noteTitleAlwaysVisible: true }, note: { title: "Saved title" } });
   await inactive(page);
   await expect(title(page)).toHaveValue("Saved title");
@@ -153,7 +153,7 @@ test("new empty note and reopened saved note read the persisted title preference
   await expect(title(page)).toHaveValue("Saved title");
   await inactive(page);
   await expect.poll(() => effectiveOpacity(title(page))).toBe(1);
-  await expect.poll(() => effectiveOpacity(pin(page))).toBe(0);
+  await expect(pin(page)).toBeHidden();
 });
 
 test("newer live title preference wins over a delayed initial settings read", async ({ page }) => {
@@ -166,7 +166,7 @@ test("newer live title preference wins over a delayed initial settings read", as
   await expect.poll(() => page.evaluate(() => (window as any).__mock.pendingSettingsReads.length)).toBe(0);
   await expect.poll(() => page.evaluate(() => (window as any).__mock.appliedSurfaces.length)).toBeGreaterThan(0);
   await expect.poll(() => effectiveOpacity(title(page))).toBe(1);
-  await expect.poll(() => effectiveOpacity(pin(page))).toBe(0);
+  await expect(pin(page)).toBeHidden();
 });
 
 test("Notes setting is off by default and keyboard toggles persist exact global patches", async ({ page }) => {

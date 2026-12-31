@@ -63,7 +63,7 @@ for (const tab of ["All", "Images"]) {
 test("four tabs remember independent pinned-only choices without changing item pins or window topmost", async ({ page }, testInfo) => {
   await openHistory(page);
   await expect(page.getByRole("tab")).toHaveCount(4);
-  await expect(page.getByRole("tab", { name: "📌 Pinned", exact: true })).toHaveCount(0);
+  await expect(page.getByRole("tab", { name: /Pinned/ })).toHaveCount(0);
   const states = [];
   for (const [name, total, filtered] of [["All", 10, 5], ["Text", 4, 2], ["Images", 4, 2], ["Links", 2, 1]] as const) {
     await page.getByRole("tab", { name, exact: true }).click();
@@ -220,10 +220,12 @@ test("unpinning the selected filtered row refreshes the loaded page without scan
   await pinFilter(page).click();
   await expect(page.getByRole("option")).toHaveCount(50);
   const previous = (await calls(page, "clips_list")).length;
-  await page.locator("#clip-200").click();
+  await page.locator("#clip-198").click();
   await page.keyboard.press("Control+p");
-  await expect(page.locator("#clip-200")).toHaveCount(0);
+  await expect(page.locator("#clip-198")).toHaveCount(0);
   await expect(page.getByRole("listbox")).toHaveAttribute("aria-busy", "false");
+  // The next pinned card takes over; the current card does not jump back to the first one.
+  await expect(page.getByRole("listbox")).toHaveAttribute("aria-activedescendant", "clip-197");
   await expect(page.getByRole("option")).toHaveCount(50);
   const refreshed = (await calls(page, "clips_list")).slice(previous);
   expect(refreshed).toHaveLength(1);

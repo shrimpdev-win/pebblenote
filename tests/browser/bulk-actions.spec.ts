@@ -12,7 +12,7 @@ test("clipboard Ctrl/Shift selection deletes together and undo restores the enti
   await page.locator("#clip-2").click({ modifiers: ["Control"] });
   await page.locator("#clip-4").click({ modifiers: ["Shift"] });
   await expect(page.getByRole("option", { selected: true })).toHaveCount(3);
-  await page.getByRole("button", { name: "Delete selected", exact: true }).click();
+  await page.getByRole("button", { name: "Delete", exact: true }).click();
   await expect(page.getByRole("option")).toHaveCount(3);
   expect(await calls(page, "clip_delete")).toEqual([]);
   await page.getByRole("button", { name: "Undo", exact: true }).click();
@@ -31,17 +31,54 @@ test("clipboard batch delete commits exact selected IDs after its undo period", 
   expect(await calls(page, "clip_delete")).toEqual([{ ids: [2, 4] }]);
 });
 
+test("selection mode keys in the empty search box never touch a card that was not picked", async ({ page }) => {
+  await page.clock.install();
+  await openApp(page, "flyout", { clips });
+  await page.locator("#clip-1").click({ modifiers: ["Control"] });
+  await page.locator("#clip-2").click({ modifiers: ["Control"] });
+  const search = page.getByRole("combobox");
+  await search.focus();
+  // The cursor rests on a card that is not picked.
+  for (let i = 0; i < 3; i++) await page.keyboard.press("ArrowDown");
+  await expect(search).toHaveAttribute("aria-activedescendant", "clip-5");
+  await page.keyboard.press("Control+s");
+  await page.keyboard.press("Control+p");
+  await expect(page.getByText("0 selected", { exact: true })).toBeVisible();
+  // Nothing picked: nothing happens to the cursor's card either.
+  for (const key of ["Delete", "Control+p", "Control+s", "Control+m"]) await page.keyboard.press(key);
+  // Space picks the cursor's card; Delete then removes that one alone.
+  await page.keyboard.press("Space");
+  await page.keyboard.press("Delete");
+  await page.clock.runFor(5100);
+  expect(await calls(page, "clips_save_zip")).toEqual([{ ids: [1, 2] }]);
+  expect(await calls(page, "clips_pin_many")).toEqual([{ ids: [1, 2], pinned: true }]);
+  expect(await calls(page, "clip_delete")).toEqual([{ ids: [5] }]);
+  for (const cmd of ["clip_pin", "clip_save_file", "clip_to_note"]) expect(await calls(page, cmd)).toEqual([]);
+});
+
+test("Ctrl+A in the empty search box does not arm Delete against the whole history", async ({ page }) => {
+  await page.clock.install();
+  await openApp(page, "flyout", { clips });
+  await expect(page.getByRole("option")).toHaveCount(6);
+  await page.getByRole("combobox").focus();
+  await page.keyboard.press("Control+a");
+  await page.keyboard.press("Delete");
+  await page.clock.runFor(5100);
+  expect(await calls(page, "clip_delete")).toEqual([{ ids: [1] }]);
+  await expect(page.getByRole("option")).toHaveCount(5);
+});
+
 test("clipboard selection supports batch pinning, failed retries and scope reset", async ({ page }) => {
   await openApp(page, "flyout", { clips });
   await page.getByRole("listbox").focus();
   await page.keyboard.press("Control+a");
   await expect(page.getByRole("option", { selected: true })).toHaveCount(6);
   await page.evaluate(() => { (window as any).__mock.pinMany = "fail"; });
-  await page.getByRole("button", { name: "Pin selected", exact: true }).click();
+  await page.getByRole("button", { name: "Pin", exact: true }).click();
   await expect(page.getByRole("status").filter({ hasText: "injected_pin_many_error" })).toBeVisible();
   await expect(page.getByRole("option", { selected: true })).toHaveCount(6);
   await page.evaluate(() => { (window as any).__mock.pinMany = "ok"; });
-  await page.getByRole("button", { name: "Pin selected", exact: true }).click();
+  await page.getByRole("button", { name: "Pin", exact: true }).click();
   await expect(page.getByText("0 selected", { exact: true })).toBeVisible();
   expect((await calls(page, "clips_pin_many")).at(-1)).toEqual({ ids: [1, 2, 3, 4, 5, 6], pinned: true });
   await page.locator("#clip-2").click();
@@ -62,7 +99,7 @@ test("note checkboxes and shift range perform bulk hide and preserve failed sele
   await expect(page.getByRole("checkbox", { checked: true })).toHaveCount(4);
   await page.getByRole("checkbox", { name: "Select note: Note 5", exact: true }).uncheck();
   await page.evaluate(() => { (window as any).__mock.bulkFailures = [3]; });
-  await page.getByRole("button", { name: "Hide selected", exact: true }).click();
+  await page.getByRole("button", { name: "Hide", exact: true }).click();
   await expect(page.getByRole("alert")).toContainText("2 completed; 1 failed");
   await expect(page.getByRole("checkbox", { checked: true })).toHaveCount(1);
   await expect(page.getByRole("checkbox", { name: "Select note: Note 3", exact: true })).toBeChecked();
@@ -74,7 +111,7 @@ test("a failed note save leaves all selected notes available and blocks duplicat
   await page.locator('[data-note-id="1"]').focus();
   await page.keyboard.press("Control+a");
   await page.evaluate(() => { (window as any).__mock.bulk = "hold"; });
-  const action = page.getByRole("button", { name: "Move selected to trash", exact: true });
+  const action = page.getByRole("button", { name: "Move to trash", exact: true });
   await action.click();
   await expect(action).toBeDisabled();
   await expect(page.getByRole("checkbox").first()).toBeDisabled();
@@ -96,9 +133,10 @@ test("empty trash confirms all pages despite search and excludes a note trashed 
   expect(await calls(page, "notes_bulk")).toHaveLength(0);
   await page.keyboard.press("Escape");
   await expect(dialog).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Empty trash", exact: true })).toBeFocused();
   await page.getByRole("button", { name: "Empty trash", exact: true }).click();
   await page.evaluate(() => { (window as any).__mock.notes.push({ ...(window as any).__mock.notes[0], id: 300, title: "New trash" }); });
-  await dialog.getByRole("button", { name: "Delete permanently", exact: true }).click();
+  await dialog.getByRole("button", { name: "Delete 125 notes permanently", exact: true }).click();
   await expect(dialog).toHaveCount(0);
   const batch = (await calls(page, "notes_bulk"))[0];
   expect(batch.action).toBe("purge");
@@ -110,7 +148,7 @@ test("selected trash can be restored and permanent deletion requires confirmatio
   await openApp(page, "library", { notes: notes.map((note) => ({ ...note, visible: false, deletedAt: 1 })) });
   await page.getByRole("button", { name: "Trash", exact: true }).click();
   await page.locator('[data-note-id="2"] h3').click({ modifiers: ["Control"] });
-  await page.getByRole("button", { name: "Restore selected", exact: true }).click();
+  await page.getByRole("button", { name: "Restore", exact: true }).click();
   await expect(page.locator('[data-note-id="2"]')).toHaveCount(0);
   await page.getByRole("checkbox", { name: "Select note: Note 3", exact: true }).check();
   await page.getByRole("group", { name: "Batch actions" }).getByRole("button", { name: "Delete permanently", exact: true }).click();

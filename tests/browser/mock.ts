@@ -29,7 +29,7 @@ export const patchNote = (page: Page, patch: Record<string, unknown>) =>
 
 /** The note header's Settings button (English). */
 export const noteSettingsButton = (page: Page) =>
-  page.getByRole("button", { name: "Settings for this note (colour, background, placement)", exact: true });
+  page.getByRole("button", { name: "Settings for this note (color, background, placement)", exact: true });
 
 /** The note header's button that opens the note library (English). Not drawn on the narrowest notes. */
 export const noteLibraryButton = (page: Page) =>

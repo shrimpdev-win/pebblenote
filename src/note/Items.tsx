@@ -4,8 +4,10 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { t } from "../i18n";
 import { api, type NoteItem } from "../lib/api";
 import { errorText } from "../lib/errors";
+import { Icon } from "../lib/Icon";
 import { uiZoom } from "../lib/theme";
 import styles from "./Note.module.css";
+import { sidewaysWheel } from "./sidewaysWheel";
 
 /** What the backend's WebView2 hook listens for; the dropped files travel with the message. */
 const DROP_MESSAGE = "pebblenote:item-drop";
@@ -16,10 +18,6 @@ const bridge = () => (window as Window & { chrome?: { webview?: WebviewBridge } 
 
 const hasFiles = (event: DragEvent | React.DragEvent) => Array.from(event.dataTransfer?.types ?? []).includes("Files");
 
-/**
- * Icons registered on a note (F4-25): files, folders and shortcuts, opened with a click.
- * They are added by dropping them on the note or from the ⋯ menu; only the path is kept.
- */
 /** PNG bytes as a `data:` URL. Icons are a few kilobytes, so the base64 cost is negligible. */
 function pngDataUrl(bytes: Uint8Array): string {
   let binary = "";
@@ -27,6 +25,13 @@ function pngDataUrl(bytes: Uint8Array): string {
   return `data:image/png;base64,${btoa(binary)}`;
 }
 
+/** Only the stand-in glyph depends on this: a path without a file extension is drawn as a folder. */
+const looksLikeFolder = (path: string) => !/\.[A-Za-z][A-Za-z0-9]{0,9}$/.test(path);
+
+/**
+ * Icons registered on a note (F4-25): files, folders and shortcuts, opened with a click.
+ * They are added by dropping them on the note or from its settings popup; only the path is kept.
+ */
 export function ItemShelf({ noteId, onError }: { noteId: number; onError: (message: string) => void }) {
   const [items, setItems] = useState<NoteItem[]>([]);
   const [icons, setIcons] = useState<Record<number, string | null>>({});
@@ -171,8 +176,8 @@ export function ItemShelf({ noteId, onError }: { noteId: number; onError: (messa
   return (
     <>
       {items.length > 0 && (
-        <div className={styles.items} role="list" aria-label={t("note.items.label")} data-note-items
-          onDragOver={acceptFiles} onDrop={dropFiles}>
+        <div ref={sidewaysWheel} className={styles.items} data-note-items onDragOver={acceptFiles} onDrop={dropFiles}>
+          <div className={styles.itemList} role="list" aria-label={t("note.items.label")}>
           {items.map((item, index) => (
             <button
               key={item.id}
@@ -200,12 +205,21 @@ export function ItemShelf({ noteId, onError }: { noteId: number; onError: (messa
               onDrop={(e) => dropItem(e, index)}
               onDragEnd={() => { setDragging(null); setTarget(null); }}
             >
-              {icons[item.id]
-                ? <img src={icons[item.id]!} alt="" draggable={false} />
-                : <span className={styles.itemGlyph} aria-hidden="true">{icons[item.id] === null ? "📄" : ""}</span>}
+              <span className={styles.itemArt}>
+                {icons[item.id]
+                  ? <img src={icons[item.id]!} alt="" draggable={false} />
+                  : <span className={styles.itemGlyph}>{icons[item.id] === null && <Icon name={looksLikeFolder(item.path) ? "folder" : "file"} size={28} />}</span>}
+                {item.missing && <span className={styles.itemWarn}><Icon name="warning" size={12} /></span>}
+              </span>
               <span className={styles.itemLabel}>{item.label}</span>
             </button>
           ))}
+          </div>
+          {/* Shown in the compact row of a small note, which leaves little room to drop files on. */}
+          <button type="button" className={styles.itemAdd} title={t("note.panel.addFile")} aria-label={t("note.panel.addFile")}
+            onClick={() => run(api.noteItemsPick(noteId, false))}>
+            <Icon name="plus" />
+          </button>
         </div>
       )}
       {fileDrag && (

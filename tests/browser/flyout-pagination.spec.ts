@@ -56,8 +56,9 @@ test("image history crosses the first page boundary using only ArrowDown", async
   await openHistory(page, 100, true);
   const list = page.getByRole("listbox");
   await list.focus();
-  for (let index = 0; index < 49; index++) await page.keyboard.press("ArrowDown");
-  await expect(list).toHaveAttribute("aria-activedescendant", "clip-1050");
+  // The grid has two columns, so each press moves two records.
+  for (let index = 0; index < 24; index++) await page.keyboard.press("ArrowDown");
+  await expect(list).toHaveAttribute("aria-activedescendant", "clip-1049");
   await settleScroll(page);
   const boundary = await pagingState(page, "image");
   await page.keyboard.press("ArrowDown");
@@ -67,6 +68,7 @@ test("image history crosses the first page boundary using only ArrowDown", async
   await page.screenshot({ path: testInfo.outputPath("keyboard-boundary.png") });
   await expect(list).toHaveAttribute("aria-activedescendant", "clip-1051");
   await expect(page.locator("#clip-1051")).toBeInViewport();
+  await expect(page.locator("#clip-1050")).toBeInViewport();
   await expect(page.getByRole("option")).toHaveCount(100);
   expect(afterArrow.scrollWidth).toBeLessThanOrEqual(afterArrow.clientWidth);
 });

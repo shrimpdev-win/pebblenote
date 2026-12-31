@@ -194,6 +194,37 @@ test("a rename from the library survives a body save that was already under way"
   await expect(titleField(page)).toHaveValue("Renamed");
 });
 
+for (const { fontSize, wrapped } of [{ fontSize: 13, wrapped: false }, { fontSize: 20, wrapped: false }, { fontSize: 13, wrapped: true }]) test(`${fontSize}px${wrapped ? ", one wrapped paragraph" : ""}: extending a selection with the keyboard keeps its moving end in view`, async ({ page }) => {
+  const lines = wrapped ? ["Several words that wrap many times in a small note. ".repeat(24).trim()] : Array.from({ length: 30 }, (_, index) => `Line ${index + 1}`);
+  const doc = JSON.stringify({ type: "doc", content: lines.map((text) => ({ type: "paragraph", content: [{ type: "text", text }] })) });
+  await page.setViewportSize({ width: 260, height: 240 });
+  await openApp(page, "note-1", { fontSize, note: { doc, contentText: lines.join("\n") } });
+  // Opening the note puts the caret at its end, a moment later.
+  await expect(async () => {
+    await page.locator(".tiptap").focus();
+    await page.keyboard.press("Control+Home");
+    await page.waitForTimeout(100);
+    expect(await page.evaluate(() => window.getSelection()!.focusOffset)).toBe(0);
+  }).toPass();
+  /** How far the line of the moving end sticks out of the text area. Inside a wrapped paragraph
+   *  that is the last highlighted line; between paragraphs the caret waits before the next one. */
+  const hidden = () => page.locator(".tiptap").evaluate((editor, wrapped) => {
+    const area = editor.parentElement!.getBoundingClientRect();
+    const selection = window.getSelection()!;
+    const node = selection.focusNode!;
+    const line = wrapped ? [...selection.getRangeAt(0).getClientRects()].at(-1)!
+      : (node instanceof Element ? node : node.parentElement!).getBoundingClientRect();
+    return Math.max(0, area.top - line.top, line.bottom - area.bottom);
+  }, wrapped);
+  for (let i = 0; i < 20; i++) await page.keyboard.press("Shift+ArrowDown");
+  await expect.poll(hidden).toBeLessThan(4);
+  // Past the top edge of the view, line by line.
+  for (let i = 0; i < 14; i++) {
+    await page.keyboard.press("Shift+ArrowUp");
+    await expect.poll(hidden, `up ${i + 1}`).toBeLessThan(4);
+  }
+});
+
 test("a rename from the library is taken over while the title field is focused but unedited", async ({ page }) => {
   await openApp(page, "note-1", { note: storedNote });
   await titleField(page).click();

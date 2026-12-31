@@ -562,7 +562,7 @@ test("trash icons are monochrome red across all skins, including the library tra
     const page = await context.newPage();
     await openApp(page, "library", { theme });
     const tab = page.getByRole("button", { name: "Trash", exact: true });
-    await expect(tab.locator("svg[data-trash-icon]")).toHaveCount(1);
+    await expect(tab.locator("svg[data-icon=\"trash\"]")).toHaveCount(1);
     const color = await tab.locator("svg").evaluate((node) => getComputedStyle(node).stroke);
     const [red, green, blue] = color.match(/[\d.]+/g)!.map(Number);
     expect(red).toBeGreaterThan(green);
@@ -572,8 +572,9 @@ test("trash icons are monochrome red across all skins, including the library tra
     await page.getByRole("article", { name: "Active note", exact: true }).focus();
     const action = page.getByRole("button", { name: "Move to trash", exact: true });
     await expect(action).toBeVisible();
-    await expect(action.locator("svg[data-trash-icon]")).toHaveCount(1);
-    await expect(action.locator("svg")).toHaveCSS("stroke", "rgb(198, 40, 40)");
+    await expect(action.locator("svg[data-icon=\"trash\"]")).toHaveCount(1);
+    // Card buttons take the theme's danger colour, the same as the tab.
+    await expect(action.locator("svg")).toHaveCSS("stroke", color);
     const ratio = await action.evaluate((button) => {
       const rgb = (value: string) => value.match(/[\d.]+/g)!.map(Number).slice(0, 3);
       const lum = (values: number[]) => values.map((value) => { const c = value / 255; return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4; }).reduce((sum, c, i) => sum + c * [0.2126, 0.7152, 0.0722][i], 0);

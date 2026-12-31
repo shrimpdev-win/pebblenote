@@ -25,7 +25,7 @@ test("note icons expose names and selected states in the Chromium accessibility 
   };
   const initial = await snapshot("initial");
   const names = initial.map((node) => node.name);
-  const settingsName = "Settings for this note (colour, background, placement)";
+  const settingsName = "Settings for this note (color, background, placement)";
   expect(names).toEqual(expect.arrayContaining([settingsName, "Hide (you can reopen it from the library)", "Bold (Ctrl+B)", "Italic (Ctrl+I)", "Underline (Ctrl+U)", "Strikethrough (Ctrl+Shift+X)", "Checklist (Ctrl+Shift+9)"]));
   expect(names.filter((name) => ["✕", "B", "⋯", "Settings", "On top"].includes(name))).toEqual([]);
   // The bar has exactly four controls; the "On top" chip is a label, not one of them.
@@ -43,7 +43,7 @@ test("note icons expose names and selected states in the Chromium accessibility 
   await page.getByRole("button", { name: "Text color / Highlight", exact: true }).click();
   await expect(page.getByRole("button", { name: "Text color / Highlight", exact: true })).toHaveAttribute("aria-expanded", "true");
   const colors = await snapshot("text-colors");
-  expect(colors.map((node) => node.name)).toEqual(expect.arrayContaining(["Text color: Black", "Text color: Red", "Text color: Orange", "Text color: Green", "Text color: Blue", "Text color: Purple", "Text color: Pink", "Text color: Gray", "Text color: White", "Clear text color"]));
+  expect(colors.map((node) => node.name)).toEqual(expect.arrayContaining(["Text color: Black", "Text color: Red", "Text color: Brown", "Text color: Green", "Text color: Blue", "Text color: Purple", "Text color: Pink", "Text color: Gray", "Text color: White", "Clear text color"]));
   await page.keyboard.press("Escape");
   await page.locator(".tiptap img").click({ button: "right" });
   const imageActions = await snapshot("image-actions");
@@ -71,9 +71,9 @@ test("the note settings popup exposes names, groups and states in the Chromium a
   const initial = await snapshot("initial");
   // The flat tree is not in reading order (note-panel.spec checks the Tab order), so compare the sets.
   expect(named(initial, "heading").sort()).toEqual(["This note", "Look", "Placement", "Actions"].sort());
-  expect(named(initial, "group")).toEqual(expect.arrayContaining(["Paper colour", "Background image", "Placement"]));
+  expect(named(initial, "group")).toEqual(expect.arrayContaining(["Paper color", "Background image", "Placement"]));
   expect(named(initial, "button").sort()).toEqual([
-    "Close", "Yellow", "Blue", "Pink", "Green", "Purple", "Gray", "Pick another colour",
+    "Close", "Yellow", "Blue", "Pink", "Green", "Purple", "Gray", "Pick another color",
     "None", "Saved background 1", "Choose image file…", "More",
     "Normal", "On top", "Desktop",
     "New note", "Copy text", "Add file icons", "Add folder icons", "Match size", "Hide", "Open the note library",
@@ -88,7 +88,7 @@ test("the note settings popup exposes names, groups and states in the Chromium a
   expect(find(initial, "button", "None")?.properties).toEqual(state("pressed", "false"));
   expect(find(initial, "button", "On top")?.properties).toEqual(state("pressed", "true"));
   expect(find(initial, "button", "More")?.properties).toEqual(state("expanded", false));
-  expect(find(initial, "button", "Pick another colour")?.properties).toEqual(state("expanded", false));
+  expect(find(initial, "button", "Pick another color")?.properties).toEqual(state("expanded", false));
 
   // One slider: over an image it is the paper tint.
   const paper = page.getByRole("slider", { name: "Paper strength", exact: true });
@@ -118,10 +118,10 @@ test("the note settings popup exposes names, groups and states in the Chromium a
 
   await page.getByRole("switch", { name: "Lock this look", exact: true }).press("Space");
   await expect(page.getByRole("switch", { name: "Lock this look", exact: true })).toBeChecked();
-  await page.getByRole("button", { name: "Pick another colour", exact: true }).click();
+  await page.getByRole("button", { name: "Pick another color", exact: true }).click();
   const custom = await snapshot("custom-colour");
   expect(find(custom, "switch", "Lock this look")?.properties).toEqual(state("checked", "true"));
-  expect(find(custom, "button", "Pick another colour")?.properties).toEqual(state("expanded", true));
+  expect(find(custom, "button", "Pick another color")?.properties).toEqual(state("expanded", true));
   expect(named(custom, "group")).toEqual(expect.arrayContaining(["Custom color"]));
   expect(named(custom, "button")).toEqual(expect.arrayContaining(["Apply"]));
   await expect(page.getByRole("textbox", { name: "Custom color", exact: true })).toBeVisible();

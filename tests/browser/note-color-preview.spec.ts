@@ -40,7 +40,7 @@ for (const theme of ["fluent", "paper", "neon", "aurora", "pop"]) {
 
     // The note's own swatches are in its settings popup (a window of its own) ...
     await openApp(page, "notepanel-1", { theme, note: { color: "yellow" } });
-    await page.getByRole("button", { name: "Pick another colour", exact: true }).click();
+    await page.getByRole("button", { name: "Pick another color", exact: true }).click();
     for (const [index, [name, id]] of colors.entries()) {
       const swatch = page.getByRole("button", { name, exact: true });
       await swatch.click();
@@ -99,7 +99,7 @@ test("live theme changes keep preset previews synchronized while explicit custom
   expect(await page.evaluate(() => (window as any).__mock.calls.filter((call: any) => call.cmd === "settings_update"))).toHaveLength(0);
 
   await openApp(page, "notepanel-1", { note: { color: "blue" } });
-  await page.getByRole("button", { name: "Pick another colour", exact: true }).click();
+  await page.getByRole("button", { name: "Pick another color", exact: true }).click();
   for (const { theme, hex } of appearances) {
     await changeTheme(page, theme);
     await expect(page.getByRole("button", { name: "Blue", exact: true })).toHaveCSS("background-color", cssRgb(hex));
@@ -110,7 +110,7 @@ test("live theme changes keep preset previews synchronized while explicit custom
   expect(await page.evaluate(() => (window as any).__mock.calls.filter((call: any) => call.cmd === "note_patch"))).toHaveLength(0);
   await customHex(page).fill("#2468ac");
   await page.getByRole("group", { name: "Custom color", exact: true }).getByRole("button", { name: "Apply", exact: true }).click();
-  const own = page.getByRole("button", { name: "Pick another colour", exact: true });
+  const own = page.getByRole("button", { name: "Pick another color", exact: true });
   for (const theme of ["fluent", "neon", "aurora"]) {
     await changeTheme(page, theme);
     await expect(customHex(page)).toHaveValue("#2468AC");

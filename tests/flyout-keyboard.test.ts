@@ -17,7 +17,7 @@ function harness(overrides: Record<string, unknown> = {}) {
   const context = {
     isComposingKey, menu: null, preview: null, query: "", current: { id: 5 }, selected: 0,
     items: [{ id: 5 }, { id: 6 }], inputRef: { current: input }, listRef: { current: list },
-    previewRef: { current: { focus() { calls.push("focusPreview"); } } },
+    selection: { active: false, ids: new Set() },
     document: { body: {}, getElementById: () => ({ getBoundingClientRect: () => ({ left: 1, top: 1 }) }) },
     TABS: [{ id: "all" }, { id: "text" }], tab: "all", hasImage: () => true,
     setTab: () => calls.push("tab"), setSelectedId: () => calls.push("select"), setQuery: () => calls.push("query"),
@@ -73,11 +73,11 @@ test("browser-default guards do not suppress application Ctrl+P/Ctrl+S", () => {
   assert.deepEqual(h.calls, ["pin", "save"]);
 });
 
-test("preview traps focus and does not dispatch actions behind the dialog", () => {
+test("an open preview keeps every key from the list behind it; Escape closes it", () => {
   const h = harness({ preview: { id: 5 } });
   h.key("Enter");
   h.key("Delete");
   h.key("Tab");
   h.key("Escape");
-  assert.deepEqual(h.calls, ["focusPreview", "preview"]);
+  assert.deepEqual(h.calls, ["preview"]);
 });

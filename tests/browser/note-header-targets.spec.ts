@@ -2,7 +2,7 @@ import { expect, test, type Page } from "@playwright/test";
 import { writeFile } from "node:fs/promises";
 import { noteLibraryButton, noteLockButton, noteSettingsButton, openApp, patchNote } from "./mock";
 
-const settingsName = "Settings for this note (colour, background, placement)";
+const settingsName = "Settings for this note (color, background, placement)";
 const hideName = "Hide (you can reopen it from the library)";
 const lockName = "Lock editing";
 const libraryName = "Open the note library (all notes, hidden notes)";
@@ -132,7 +132,7 @@ test("the Settings button opens and closes the popup with an explicit intent, by
   await expect(settings).toHaveAttribute("aria-haspopup", "dialog");
   await expect(settings).toHaveAttribute("aria-expanded", "false");
   await expect(settings).toHaveText("Settings");
-  await expect(settings.locator('[data-window-control-icon="settings"]')).toHaveCount(1);
+  await expect(settings.locator('[data-icon="settings"]')).toHaveCount(1);
   await settings.click();
   await expect(settings).toHaveAttribute("aria-expanded", "true");
   await settings.click();
@@ -206,7 +206,7 @@ test("the library button opens the note library and leaves the note as it is", a
   await openApp(page, "note-1", { note: { title: "Where are my notes" } });
   const library = noteLibraryButton(page);
   await expect(library).toHaveAttribute("title", libraryName);
-  await expect(library.locator('[data-window-control-icon="library"]')).toHaveCount(1);
+  await expect(library.locator('[data-icon="library"]')).toHaveCount(1);
   await library.click();
   await expect.poll(() => calls(page, "open_panel")).toEqual([{ panel: "library" }]);
   // Nothing happens to the note: it is not hidden, and its settings popup is not opened.
@@ -258,12 +258,12 @@ test("a chip names what is switched on for the note, and is not a control", asyn
   await patchNote(page, { alwaysOnTop: true });
   await expect(chip).toHaveAttribute("data-note-place", "top");
   await expect(chip).toHaveText("On top");
-  await expect(chip.locator('[data-window-control-icon="top"]')).toHaveCount(1);
+  await expect(chip.locator('[data-icon="top"]')).toHaveCount(1);
   await expect(chip).toHaveAttribute("title", "Stays visible above your other windows.");
   await page.evaluate(() => (window as any).__TAURI_INTERNALS__.invoke("note_desk_attach", { id: 1 }));
   await expect(chip).toHaveAttribute("data-note-place", "desk");
   await expect(chip).toHaveText("Desktop");
-  await expect(chip.locator('[data-window-control-icon="magnet"]')).toHaveCount(1);
+  await expect(chip.locator('[data-icon="desk"]')).toHaveCount(1);
   await expect(chip).toHaveAttribute("title", /behind your other windows/);
   await expect(chip).toHaveCount(1);
   // It shows a state; pressing it drags the note like the rest of the bar.

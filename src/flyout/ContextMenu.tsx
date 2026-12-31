@@ -4,7 +4,6 @@ import type { Clip } from "../lib/api";
 import { uiZoom } from "../lib/theme";
 import { isComposingKey } from "../lib/keyboard";
 import { validateSourceExe } from "../lib/exclusions";
-import { TrashIcon } from "../lib/TrashIcon";
 import styles from "./Flyout.module.css";
 
 export interface MenuItem {
@@ -16,39 +15,103 @@ export interface MenuItem {
 
 export type MenuEntry = MenuItem | "separator";
 
+/** Where a menu opens: at the pointer, or beside the button that opened it. */
+export interface MenuPoint {
+  clientX: number;
+  clientY: number;
+  opener?: HTMLElement;
+}
+
 interface Props {
   x: number;
   y: number;
+  opener?: HTMLElement;
   items: MenuEntry[];
   onClose: () => void;
 }
 
-/** App-specific right-click menu, positioned at the cursor and kept inside the window. */
-export function ContextMenu({ x, y, items, onClose }: Props) {
+/** Space kept from the window edges and from the opening button (CSS px). */
+const GAP = 4;
+/** A menu beside its button narrows down to this before it would rather scroll above or below. */
+const MIN_SIDE_WIDTH = 150;
+/** Windows this short (CSS px) get tighter rows, so Delete is reached without scrolling. */
+const SHORT_WINDOW = 420;
+
+export interface Placement {
+  left: number;
+  top: number;
+  width?: number;
+  maxHeight?: number;
+}
+
+/** Below the button if the menu fits there, else above, else beside it: it never covers the button. */
+export function beside(button: DOMRect, menu: HTMLElement): Placement {
+  const zoom = uiZoom();
+  const vw = window.innerWidth / zoom;
+  const vh = window.innerHeight / zoom;
+  const width = menu.offsetWidth;
+  const height = menu.offsetHeight;
+  const top = button.top / zoom;
+  const bottom = button.bottom / zoom;
+  const left = button.left / zoom;
+  const right = button.right / zoom;
+  const across = Math.max(GAP, Math.min(left, vw - width - GAP));
+  if (bottom + GAP + height <= vh - GAP) return { left: across, top: bottom + GAP };
+  if (top - GAP - height >= GAP) return { left: across, top: top - GAP - height };
+  const down = Math.max(GAP, Math.min(top, vh - height - GAP));
+  const least = Math.min(width, MIN_SIDE_WIDTH);
+  const before = left - 2 * GAP;
+  const after = vw - right - 2 * GAP;
+  if (before >= least || after >= least) {
+    const onLeft = before >= least;
+    const room = Math.min(width, onLeft ? before : after);
+    return {
+      left: onLeft ? left - GAP - room : right + GAP,
+      top: down,
+      width: room < width ? room : undefined,
+      maxHeight: vh - down - GAP,
+    };
+  }
+  // No side is wide enough: the roomier of below and above, scrolling.
+  return vh - bottom >= top
+    ? { left: across, top: bottom + GAP, maxHeight: vh - bottom - 2 * GAP }
+    : { left: across, top: GAP, maxHeight: top - 2 * GAP };
+}
+
+/** App-specific menu of a card: at the cursor for a right click, beside its More button otherwise. */
+export function ContextMenu({ x, y, opener, items, onClose }: Props) {
   const ref = useRef<HTMLDivElement>(null);
-  const [pos, setPos] = useState({ left: x, top: y });
+  const [place, setPlace] = useState<Placement>({ left: x, top: y });
   const zoom = uiZoom();
   const maxWidth = Math.max(0, window.innerWidth / zoom - 8);
   const maxHeight = Math.max(0, window.innerHeight / zoom - 8);
+  const short = window.innerHeight / zoom <= SHORT_WINDOW;
 
   useLayoutEffect(() => {
     const el = ref.current;
     if (!el) return;
     // With the root `zoom` (text size setting), CSS `left`/`top` and `offsetWidth`/`offsetHeight`
-    // are in zoomed CSS coordinates while `x`/`y` and `innerWidth`/`innerHeight` are client pixels.
+    // are in zoomed CSS coordinates while client rects, `x`/`y` and `innerWidth` are not.
+    if (opener) {
+      setPlace(beside(opener.getBoundingClientRect(), el));
+      return;
+    }
     const zoom = uiZoom();
     const vw = window.innerWidth / zoom;
     const vh = window.innerHeight / zoom;
-    const left = Math.max(4, Math.min(x / zoom, vw - el.offsetWidth - 4));
-    const top = Math.max(4, Math.min(y / zoom, vh - el.offsetHeight - 4));
-    setPos({ left, top });
-  }, [x, y]);
+    const left = Math.max(GAP, Math.min(x / zoom, vw - el.offsetWidth - GAP));
+    const top = Math.max(GAP, Math.min(y / zoom, vh - el.offsetHeight - GAP));
+    setPlace({ left, top });
+  }, [x, y, opener]);
 
   useEffect(() => {
     const previous = document.activeElement as HTMLElement | null;
     ref.current?.querySelector<HTMLButtonElement>("button")?.focus();
     const close = (e: Event) => {
-      if (e instanceof MouseEvent && ref.current?.contains(e.target as Node)) return;
+      if (e.target instanceof Node) {
+        // A press on the opening button toggles the menu itself; closing here would reopen it.
+        if (ref.current?.contains(e.target) || (e.type === "pointerdown" && opener?.contains(e.target))) return;
+      }
       onClose();
     };
     const onKey = (e: KeyboardEvent) => {
@@ -81,10 +144,22 @@ export function ContextMenu({ x, y, items, onClose }: Props) {
       window.removeEventListener("keydown", onKey, true);
       if (previous?.isConnected) previous.focus();
     };
-  }, [onClose]);
+  }, [onClose, opener]);
 
   return (
-    <div ref={ref} className={styles.menu} style={{ ...pos, minWidth: Math.min(200, maxWidth), maxWidth, maxHeight }} role="menu" onContextMenu={(e) => e.preventDefault()}>
+    <div
+      ref={ref}
+      className={`${styles.menu} ${short ? styles.menuShort : ""} ${place.width ? styles.menuNarrow : ""}`}
+      style={{
+        left: place.left,
+        top: place.top,
+        minWidth: place.width ?? Math.min(200, maxWidth),
+        maxWidth: place.width ?? maxWidth,
+        maxHeight: place.maxHeight ?? maxHeight,
+      }}
+      role="menu"
+      onContextMenu={(e) => e.preventDefault()}
+    >
       {items.map((item, i) =>
         item === "separator" ? (
           <div key={`sep-${i}`} className={styles.menuSep} />
@@ -95,12 +170,14 @@ export function ContextMenu({ x, y, items, onClose }: Props) {
             role="menuitem"
             className={item.danger ? styles.menuDanger : ""}
             onPointerMove={(e) => { if ((e.movementX || e.movementY) && document.activeElement !== e.currentTarget) e.currentTarget.focus(); }}
-            onClick={() => {
+            onClick={(e) => {
+              // The second click of a double-click opened the menu, not chose from it.
+              if (e.detail > 1) return;
               onClose();
               item.run();
             }}
           >
-            <span>{item.danger && <><TrashIcon /> </>}{item.label}</span>
+            <span>{item.label}</span>
             {item.shortcut && <kbd>{item.shortcut}</kbd>}
           </button>
         ),

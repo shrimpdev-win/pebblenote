@@ -3,11 +3,11 @@ import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from
 import { t, useT, type Key } from "../i18n";
 import { api, blobUrl, settingsApi, type AppSettings, type Note, type NoteColor, type NotePatch } from "../lib/api";
 import { ColorPicker } from "../lib/ColorPicker";
-import { contrastText, noteColorHex, notePaper } from "../lib/colors";
+import { contrastText, noteBar, noteColorHex, notePaper } from "../lib/colors";
 import { ConfirmDialog } from "../lib/ConfirmDialog";
 import { errorText } from "../lib/errors";
+import { Icon, type IconName } from "../lib/Icon";
 import { uiZoom } from "../lib/theme";
-import { TrashIcon } from "../lib/TrashIcon";
 import { BG_POSITIONS, backgroundOpacity, effectiveBackground } from "./Background";
 import { BackgroundClarity } from "./BackgroundClarity";
 import { markdownForExport } from "./exportMarkdown";
@@ -27,40 +27,19 @@ const COLORS: { id: NoteColor; name: Key }[] = [
 ];
 
 type Place = "normal" | "top" | "desk";
-const PLACES: { id: Place; label: Key; hint: Key; icon: keyof typeof ICONS }[] = [
+const PLACES: { id: Place; label: Key; hint: Key; icon: IconName }[] = [
   { id: "normal", label: "note.panel.placeNormal", hint: "note.panel.placeNormalHint", icon: "window" },
   { id: "top", label: "note.panel.placeTop", hint: "note.panel.placeTopHint", icon: "top" },
   { id: "desk", label: "note.panel.placeDesk", hint: "note.panel.placeDeskHint", icon: "desk" },
 ];
 
-const ICONS = {
-  close: "m6 6 12 12M18 6 6 18",
-  plus: "M12 5v14M5 12h14",
-  check: "M20 6 9 17l-5-5",
-  chevron: "m6 9 6 6 6-6",
-  window: "M5 4h14a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2ZM3 9h18",
-  top: "M5 4h14M12 20V8M7 13l5-5 5 5",
-  desk: "M4 3h16a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2ZM8 21h8M12 17v4",
-  copy: "M11 9h9a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2h-9a2 2 0 0 1-2-2v-9a2 2 0 0 1 2-2ZM5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1",
-  file: "M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8ZM14 2v6h6",
-  folder: "M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.7-.9l-.8-1.2A2 2 0 0 0 7.9 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z",
-  hide: "M9.9 9.9a3 3 0 1 0 4.2 4.2M10.7 5.1A10.4 10.4 0 0 1 12 5c7 0 10 7 10 7a13.2 13.2 0 0 1-1.7 2.7M6.6 6.6A13.5 13.5 0 0 0 2 12s3 7 10 7a9.7 9.7 0 0 0 5.4-1.6M2 2l20 20",
-  fit: "M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7",
-  external: "M15 3h6v6M10 14 21 3M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6",
-  list: "M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01",
-};
-
-/** The tick must stay readable on every paper: light in most themes, dark in Terminal Neon, anything for a custom colour. */
-const swatchStyle = (color: NoteColor) => ({ background: notePaper(color), color: contrastText(noteColorHex(color)) });
-
-function Icon({ name }: { name: keyof typeof ICONS }) {
-  return (
-    <svg className={styles.icon} aria-hidden="true" focusable="false" width="16" height="16" viewBox="0 0 24 24"
-      fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
-      <path d={ICONS[name]} />
-    </svg>
-  );
-}
+/** The paper, with its title-bar colour as a band on top (the pale papers alone look alike).
+ *  The tick must stay readable on every paper: light in most themes, dark in Terminal Neon, anything for a custom colour. */
+const swatchStyle = (color: NoteColor) => ({
+  backgroundColor: notePaper(color),
+  backgroundImage: `linear-gradient(${noteBar(color)} 0 30%, transparent 0)`,
+  color: contrastText(noteColorHex(color)),
+});
 
 function Toggle({ label, hint, checked, onChange }: { label: string; hint?: string; checked: boolean; onChange: (next: boolean) => void }) {
   const id = useId();
@@ -89,6 +68,7 @@ export default function NotePanel({ id, themeVersion }: { id: number; themeVersi
   const [more, setMore] = useState(false);
   const [multi, setMulti] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
+  const deleteRef = useRef<HTMLButtonElement>(null);
   /** What "apply to all notes" will do once confirmed: exactly what was on screen when asked. */
   const [applyAll, setApplyAll] = useState<{ background: NonNullable<Parameters<typeof settingsApi.applyBackgroundAll>[0]>; choices: string[]; count: number } | null>(null);
   const applyAllRef = useRef<HTMLButtonElement>(null);
@@ -177,7 +157,6 @@ export default function NotePanel({ id, themeVersion }: { id: number; themeVersi
     setBusy(true);
     setError(null);
     setNotice(null);
-    setConfirmDelete(false);
     try {
       const result = await work();
       done?.(result);
@@ -301,7 +280,7 @@ export default function NotePanel({ id, themeVersion }: { id: number; themeVersi
                     <button key={hash} type="button" className={styles.thumb} aria-label={t("note.bg.savedItem", { n: index + 1 })} aria-pressed={on}
                       disabled={multi && !on && choices.length >= MAX_CHOICES} onClick={() => pickBackground(hash)}>
                       <img src={blobUrl("thumb", hash)} alt="" draggable={false} />
-                      {on && <span className={styles.thumbCheck} aria-hidden="true"><Icon name="check" /></span>}
+                      {on && <span className={styles.thumbCheck} aria-hidden="true"><Icon name="check" size={12} /></span>}
                     </button>
                   );
                 })}
@@ -334,7 +313,7 @@ export default function NotePanel({ id, themeVersion }: { id: number; themeVersi
             <div className={styles.fold}>
               <button type="button" className={styles.foldButton} aria-expanded={more} aria-controls="np-more" onClick={() => setMore((open) => !open)}>
                 <span>{t("note.panel.more")}</span>
-                <Icon name="chevron" />
+                <Icon name="chevronDown" />
               </button>
               {more && (
                 <fieldset id="np-more" className={styles.foldBody} disabled={busy}>
@@ -394,7 +373,7 @@ export default function NotePanel({ id, themeVersion }: { id: number; themeVersi
               {/* Where hidden notes come back from; it leaves this note, so it says where it goes. */}
               <button type="button" className={styles.tileWide} disabled={busy} aria-labelledby="np-library" aria-describedby="np-library-hint"
                 onClick={() => void run(() => api.openPanel("library"))}>
-                <Icon name="list" />
+                <Icon name="library" />
                 <span className={styles.tileText}>
                   <span id="np-library">{t("note.panel.library")}</span>
                   <small id="np-library-hint">{t("note.panel.libraryHint")}</small>
@@ -410,19 +389,29 @@ export default function NotePanel({ id, themeVersion }: { id: number; themeVersi
       </div>
 
       <footer ref={footRef} className={styles.foot}>
-        {confirmDelete ? (
-          <button type="button" className={`${styles.link} ${styles.danger}`} disabled={busy} onClick={() => void run(() => api.noteDelete(id), close)}>
-            <TrashIcon /> {t("note.confirmDelete")}
-          </button>
-        ) : (
-          <button type="button" className={`${styles.link} ${styles.danger}`} disabled={busy} onClick={() => setConfirmDelete(true)}>
-            <TrashIcon /> {t("common.delete")}
-          </button>
-        )}
+        <button ref={deleteRef} type="button" className={`${styles.link} ${styles.danger}`} disabled={busy} onClick={() => setConfirmDelete(true)}>
+          <Icon name="trash" /> {t("common.delete")}
+        </button>
         <button type="button" className={styles.link} onClick={() => void api.openPanel("settings").catch((reason) => setError(errorText(reason)))}>
           {t("note.panel.appSettings")} <Icon name="external" />
         </button>
       </footer>
+
+      {confirmDelete && (
+        <ConfirmDialog
+          title={t("note.trashTitle")}
+          message={t("note.trashMessage")}
+          confirmLabel={t("library.toTrash")}
+          busy={busy}
+          onCancel={() => setConfirmDelete(false)}
+          onConfirm={() => {
+            // Focus goes back before the change disables the button; run() returns it after a failure.
+            deleteRef.current?.focus();
+            setConfirmDelete(false);
+            void run(() => api.noteDelete(id), close);
+          }}
+        />
+      )}
 
       {applyAll && (
         <ConfirmDialog

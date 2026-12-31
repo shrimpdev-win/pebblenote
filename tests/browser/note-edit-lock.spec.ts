@@ -171,6 +171,21 @@ test("a double-click on the padlock itself: locks an open note once, unlocks a l
   expect((await calls(page, "note_patch")).map((call: any) => call.patch.editLocked)).toEqual([true, false]);
 });
 
+test("a single click on a locked note's padlock says how to unlock it, a double-click just unlocks", async ({ page }) => {
+  await openApp(page, "note-1", { note: lockedNote });
+  await expectLocked(page);
+  const hint = page.getByRole("status").filter({ hasText: "Double-click to unlock" });
+  await noteLockButton(page).click();
+  await expect(hint).toBeVisible();
+  await expectLocked(page);
+  // It is a passing note, not a message to dismiss.
+  await expect(hint).toHaveCount(0, { timeout: 6000 });
+  await noteLockButton(page).dblclick();
+  await expectLocked(page, false);
+  await page.waitForTimeout(800);
+  await expect(hint).toHaveCount(0);
+});
+
 test("the keyboard switches the lock both ways", async ({ page }) => {
   await openApp(page, "note-1", { note: { ...lockedNote, editLocked: false } });
   await noteLockButton(page).focus();

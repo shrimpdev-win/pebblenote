@@ -1639,9 +1639,9 @@ fn save_geometry_with_conn(conn: &r2d2_sqlite::rusqlite::Connection, window: &We
     notes::update_geometry(conn, id, g, monitor.as_deref())
 }
 
-/// Position for a new note: next to `near` if given, otherwise at the mouse cursor (or adjacent to
-/// the flyout when spawned from inside the always-on-top flyout).
-fn spawn_position(app: &AppHandle, near: Option<&WebviewWindow>, cursor: Option<(f64, f64)>, avoid_flyout: bool) -> Option<(i32, i32)> {
+/// Position for a new note of the logical `size`: next to `near` if given, otherwise at the mouse
+/// cursor (or adjacent to the flyout when spawned from inside the always-on-top flyout).
+fn spawn_position(app: &AppHandle, near: Option<&WebviewWindow>, size: (u32, u32), cursor: Option<(f64, f64)>, avoid_flyout: bool) -> Option<(i32, i32)> {
     if let Some(p) = near.and_then(|w| w.outer_position().ok()) {
         return Some((p.x + SPAWN_OFFSET, p.y + SPAWN_OFFSET));
     }
@@ -1653,7 +1653,7 @@ fn spawn_position(app: &AppHandle, near: Option<&WebviewWindow>, cursor: Option<
         .or_else(|| app.primary_monitor().ok().flatten())?;
     let area = monitor.work_area();
     let scale = monitor.scale_factor();
-    let (w, h) = ((notes::DEFAULT_W as f64 * scale) as i32, (notes::DEFAULT_H as f64 * scale) as i32);
+    let (w, h) = ((f64::from(size.0) * scale) as i32, (f64::from(size.1) * scale) as i32);
     let max_x = (area.position.x + area.size.width as i32 - w).max(area.position.x);
     let max_y = (area.position.y + area.size.height as i32 - h).max(area.position.y);
     let (mut x, mut y) = (cx as i32 - SPAWN_OFFSET, cy as i32 - SPAWN_OFFSET);
@@ -1711,8 +1711,9 @@ pub fn create_with_focus(
         set_all_hidden(app, false)?;
     }
     let near = near_id.and_then(|id| app.get_webview_window(&label(id)));
-    let (x, y) = spawn_position(app, near.as_ref(), cursor, !focus).unzip();
     let state = app.state::<AppState>();
+    let size = notes::new_note_size(&*state.pool.get()?)?;
+    let (x, y) = spawn_position(app, near.as_ref(), size, cursor, !focus).unzip();
     let mut conn = state.pool.get()?;
     let tx = conn.transaction()?;
     let at = now_ms();

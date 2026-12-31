@@ -1,0 +1,74 @@
+/* A strip of a desktop: note on the left, clipboard window on the right, taskbar below. */
+.scene {
+  position: relative;
+  flex: none;
+  display: grid;
+  grid-template-columns: minmax(0, 200px) minmax(0, 280px);
+  justify-content: space-between;
+  gap: 16px;
+  padding: 10px 20px 40px;
+  overflow: hidden;
+  border: var(--border-w) solid var(--line-strong);
+  border-radius: var(--radius-card);
+  background: color-mix(in srgb, var(--accent) 14%, var(--panel-solid));
+  font-size: 12px;
+  line-height: 1.4;
+}
+.scene b, .scene strong, .title { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+
+.note {
+  align-self: start;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 0 12px 16px;
+  border-radius: var(--radius-card);
+  background: var(--note-yellow);
+  color: var(--note-text);
+  font-family: var(--font-note);
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.18);
+}
+.note strong { margin: 0 -12px 2px; padding: 6px 12px; border-radius: var(--radius-card) var(--radius-card) 0 0; border-bottom: var(--note-bar-border); background: var(--note-yellow-bar); color: #000; font-size: 13px; }
+.note > span { display: flex; align-items: center; gap: 7px; }
+.note i { flex: none; width: 14px; height: 14px; display: grid; place-items: center; border: 1.5px solid currentColor; border-radius: var(--radius-sm); }
+.note i svg { stroke-width: 3.5; }
+.done { text-decoration: line-through; color: var(--note-muted); }
+
+.window {
+  align-self: end;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px;
+  border: var(--border-w) solid var(--panel-border);
+  border-radius: var(--radius-card);
+  background: var(--panel-solid);
+  color: var(--text);
+  box-shadow: var(--shadow-panel);
+}
+.title { display: flex; align-items: center; justify-content: space-between; padding: 0 4px 2px; font-size: 13px; font-weight: 600; }
+.window > span { display: flex; align-items: center; gap: 8px; padding: 5px 8px; border: 1px solid var(--line); border-radius: var(--radius-btn); background: var(--card); }
+.window > span svg { color: var(--sub); }
+.window b { font-weight: 400; }
+.window > .selected { border-color: var(--accent); }
+
+.taskbar {
+  position: absolute;
+  inset: auto 0 0;
+  height: 32px;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  padding: 0 24px;
+  border-top: 1px solid var(--line-strong);
+  background: var(--panel-solid);
+  color: var(--sub);
+}
+.taskbar svg { transform: rotate(180deg); }
+.taskbar img { box-sizing: content-box; padding: 2px; border-radius: var(--radius-sm); outline: 2px solid var(--accent); }
+
+@container (max-width: 420px) {
+  .scene { grid-template-columns: minmax(0, 2fr) minmax(0, 3fr); gap: 10px; padding: 14px 12px 44px; }
+  .taskbar { padding: 0 16px; }
+}

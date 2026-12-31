@@ -6,7 +6,7 @@ import { heldCommands, holdCommand, noteSettingsButton, openApp, patchNote, rele
 // window (`note-1`) paints it when the change is announced.
 const picker = (page: Page) => page.locator("[data-note-panel]").getByRole("group", { name: "Custom color", exact: true });
 const hexInput = (group: ReturnType<typeof picker>) => group.getByRole("textbox", { name: "Custom color", exact: true });
-const ownColor = (page: Page) => page.getByRole("button", { name: "Pick another colour", exact: true });
+const ownColor = (page: Page) => page.getByRole("button", { name: "Pick another color", exact: true });
 const nativeColor = (page: Page) => page.evaluate(() => (window as any).__mock.appliedSurfaces.at(-1)?.color);
 const savedNote = (page: Page) => page.evaluate(() => ({ ...(window as any).__mock.note }));
 const colorPatches = (page: Page) => page.evaluate(() => (window as any).__mock.calls.filter((call: any) => call.cmd === "note_patch").map((call: any) => call.args));
@@ -258,4 +258,33 @@ test("custom text color preserves selection through focused input and applies to
   await expect(custom.locator('input[type="color"]')).toHaveValue("#0c2238");
   expect((await savedNote(page)).doc).toBe(rgbDoc);
   expect(await page.evaluate(() => (window as any).__mock.calls.filter((call: any) => call.cmd === "note_save"))).toHaveLength(0);
+});
+
+test("the text colour menu leaves out what would vanish into plain paper", async ({ page }) => {
+  const white = page.getByRole("button", { name: "Text color: White", exact: true });
+  const black = page.getByRole("button", { name: "Text color: Black", exact: true });
+  const openColors = () => page.getByRole("button", { name: "Text color / Highlight", exact: true }).click();
+
+  await openApp(page, "note-1");
+  await openColors();
+  await expect(black).toBeVisible();
+  await expect(white).toHaveCount(0);
+
+  // On a dark paper of one's own it is black that would vanish.
+  await openApp(page, "note-1", { note: { color: "#031523" } });
+  await openColors();
+  await expect(white).toBeVisible();
+  await expect(black).toHaveCount(0);
+
+  // Text that already is white keeps its swatch, so it still shows as chosen.
+  const doc = JSON.stringify({ type: "doc", content: [{ type: "paragraph", content: [{ type: "text", text: "Pale", marks: [{ type: "textStyle", attrs: { color: "#ffffff" } }] }] }] });
+  await openApp(page, "note-1", { note: { doc, contentText: "Pale" } });
+  await page.locator(".tiptap").press("Control+End");
+  await openColors();
+  await expect(white).toHaveAttribute("aria-pressed", "true");
+
+  // Over a background image the paper colour is not what is behind the text.
+  await openApp(page, "note-1", { note: { bgHash: "a".repeat(64) } });
+  await openColors();
+  await expect(white).toBeVisible();
 });

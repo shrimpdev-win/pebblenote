@@ -47,14 +47,14 @@ test("settings section navigation reveals the new heading after a long page", as
   await expect.poll(() => page.locator("main").evaluate((main) => main.scrollTop)).toBe(0);
 });
 
-test("library rename cancellation restores keyboard focus to the rename action", async ({ page }) => {
+test("library rename cancellation returns keyboard focus to its card", async ({ page }) => {
   await openApp(page, "library");
   const card = page.getByRole("article");
   await card.focus();
   const rename = card.getByRole("button", { name: "Rename", exact: true });
   await rename.click();
   await card.getByRole("textbox", { name: "Rename", exact: true }).press("Escape");
-  await expect(rename).toBeFocused();
+  await expect(card).toBeFocused();
   await expect(card.getByRole("button", { name: "Move to trash", exact: true })).toBeVisible();
 });
 
@@ -75,20 +75,25 @@ test("library permanent deletion blocks duplicate requests and preserves cancell
       });
     };
   });
-  await card.getByRole("button", { name: "Delete permanently", exact: true }).click();
-  const confirm = card.getByRole("button", { name: "Confirm permanent deletion", exact: true });
-  await confirm.evaluate((button: HTMLButtonElement) => { button.click(); button.click(); });
-  await expect(confirm).toBeDisabled();
+  const purge = card.getByRole("button", { name: "Delete permanently", exact: true });
+  await purge.click();
+  const dialog = page.getByRole("alertdialog");
+  await dialog.getByRole("button", { name: "Delete 1 note permanently", exact: true })
+    .evaluate((button: HTMLButtonElement) => { button.click(); button.click(); });
+  // Busy: the confirm button (now showing progress) and Cancel both wait for the answer.
+  await expect(dialog.getByRole("button").last()).toBeDisabled();
+  await expect(dialog.getByRole("button", { name: "Cancel", exact: true })).toBeDisabled();
   expect(await page.evaluate(() => (window as any).__purgeRequests)).toBe(1);
   await page.evaluate(() => (window as any).__failPurge());
   await expect(page.getByRole("alert")).toContainText("injected_purge_error");
-  await expect(confirm).toBeEnabled();
-  await card.getByRole("button", { name: "Cancel", exact: true }).click();
-  await expect(card.getByRole("button", { name: "Delete permanently", exact: true })).toBeFocused();
+  await expect(dialog).toHaveCount(0);
+  await expect(card).toHaveCount(1);
+  await expect(purge).toBeFocused();
   await page.keyboard.press("Enter");
-  await expect(card.getByRole("button", { name: "Cancel", exact: true })).toBeFocused();
+  await expect(dialog.getByRole("button", { name: "Cancel", exact: true })).toBeFocused();
   await page.keyboard.press("Escape");
-  await expect(card.getByRole("button", { name: "Delete permanently", exact: true })).toBeFocused();
+  await expect(dialog).toHaveCount(0);
+  await expect(purge).toBeFocused();
   expect(await page.evaluate(() => (window as any).__purgeRequests)).toBe(1);
 });
 

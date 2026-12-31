@@ -8,7 +8,7 @@ const pinButton = (page: Page, note = false) => note ? noteSettingsButton(page) 
 const closeButton = (page: Page, note = false) => page.getByRole("button", { name: note ? "Hide (you can reopen it from the library)" : "Close", exact: true });
 
 async function icon(button: Locator, kind: "top" | "close" | "settings") {
-  await expect(button.locator(`[data-window-control-icon="${kind}"]`)).toHaveCount(1);
+  await expect(button.locator(`[data-icon="${kind}"]`)).toHaveCount(1);
   return button.evaluate((button) => {
     const svg = button.querySelector("svg")!;
     const bounds = (element: Element) => { const r = element.getBoundingClientRect(); return { x: r.x, y: r.y, right: r.right, bottom: r.bottom, width: r.width, height: r.height }; };
@@ -112,7 +112,7 @@ test("flyout pin and close retain names, pressed state, keyboard activation and 
 test("the note's Settings button keeps its name and shows the popup's state while close still flushes and hides", async ({ page }) => {
   await openApp(page, "note-1");
   const settings = pinButton(page, true);
-  const tip = "Settings for this note (colour, background, placement)";
+  const tip = "Settings for this note (color, background, placement)";
   await expect(settings).toHaveAttribute("aria-haspopup", "dialog");
   await expect(settings).toHaveAttribute("aria-expanded", "false");
   await expect(settings).toHaveAttribute("title", tip);

@@ -14,7 +14,7 @@ test("unknown startup state leaves theme and note preferences usable", async ({ 
   await expect(page.getByText("Status unknown", { exact: true })).toBeVisible();
   await expect(page.getByRole("alert")).toContainText("Other settings remain available");
   await expect(startup(page)).toHaveCount(0);
-  await page.getByRole("button", { name: "Paper Desk — analog paper", exact: true }).click();
+  await page.getByRole("button", { name: "Paper", exact: true }).click();
   await expect(page.locator("html")).toHaveAttribute("data-skin", "paper");
   await expectNotePreferencesUsable(page);
   await page.getByRole("button", { name: "Check status", exact: true }).click();
@@ -35,7 +35,7 @@ test("pending OS mutation disables only startup controls and policy errors prese
   });
   await startup(page).click();
   await expect(startup(page)).toBeDisabled();
-  await page.getByRole("button", { name: "Paper Desk — analog paper", exact: true }).click();
+  await page.getByRole("button", { name: "Paper", exact: true }).click();
   await expect(page.locator("html")).toHaveAttribute("data-skin", "paper");
   await page.evaluate(() => (window as any).__finishStartup({ autostart: false, autostartError: "policy", autostartBusy: false, autostartRevision: 2 }));
   await expect(startup(page)).not.toBeChecked();

@@ -1,21 +1,22 @@
 import { listen } from "@tauri-apps/api/event";
 import { invoke } from "@tauri-apps/api/core";
 import { Selection } from "@tiptap/pm/state";
-import { EditorContent, useEditor, useEditorState, type Editor } from "@tiptap/react";
+import { EditorContent, useEditor, useEditorState, type ChainedCommands, type Editor } from "@tiptap/react";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { flushSync } from "react-dom";
 import { t, useT, type Key } from "../i18n";
 import { api, settingsApi, type AppSettings, type Note as NoteModel, type NotePatch } from "../lib/api";
 import { BackgroundLayer, backgroundOpacity, effectiveBackground } from "./Background";
 import { ItemShelf } from "./Items";
-import { blobHashes, blobHashOf, extensions, FONT_FAMILIES, FONT_SIZES, isOpenableUrl, looksLikeMarkdown, TEXT_COLORS, toggleTask } from "./editor";
+import { blobHashes, blobHashOf, extensions, FONT_FAMILIES, FONT_SIZES, isOpenableUrl, looksLikeMarkdown, scrollToSelection, TEXT_COLORS, TEXT_COLORS_ON_DARK, toggleTask } from "./editor";
 import styles from "./Note.module.css";
 import { uiZoom } from "../lib/theme";
-import { WindowControlIcon } from "../lib/WindowControlIcon";
+import { Icon } from "../lib/Icon";
 import { ColorPicker } from "../lib/ColorPicker";
-import { cssRgbHex, noteColorStyle } from "../lib/colors";
+import { contrastRatio, contrastText, cssRgbHex, noteColorStyle } from "../lib/colors";
 import { SaveSession, readDraft, recoveryDraft, type NoteDraft } from "./save-session";
-import { errorText } from "../lib/errors";
-import { IconLabel } from "../lib/IconLabel";
+import { errorReason, errorText } from "../lib/errors";
+import { sidewaysWheel } from "./sidewaysWheel";
 import {
   BOOT_HYDRATION_RETRY_DELAYS,
   isRetryAborted,
@@ -28,7 +29,7 @@ import {
 const SAVE_DEBOUNCE_MS = 500;
 /** The recovery snapshot (JSON, text, Markdown) is built at most this often while typing. */
 const REMEMBER_THROTTLE_MS = 250;
-const saveFailure = (error: unknown) => `${t("note.saveFailed")} ${errorText(error)}`;
+const saveFailure = (error: unknown) => `${t("note.saveFailed")} ${errorReason(error)}`;
 
 function deferred() {
   let resolve!: () => void;
@@ -36,9 +37,12 @@ function deferred() {
   return { promise, resolve };
 }
 const TEXT_COLOR_LABELS: Record<string, Key> = {
-  "#000000": "note.color.black", "#d93025": "note.color.red", "#e8710a": "note.color.orange",
-  "#188038": "note.color.green", "#1a73e8": "note.color.blue", "#9334e6": "note.color.purple",
+  "#000000": "note.color.black", "#bb1f1c": "note.color.red", "#a34600": "note.color.brown",
+  "#146c2e": "note.color.green", "#1859b8": "note.color.blue", "#8a2ccf": "note.color.purple",
   "#c2185b": "note.color.pink", "#5f6368": "note.color.gray", "#ffffff": "note.color.white",
+  // The brighter inks of dark paper.
+  "#d93025": "note.color.red", "#e8710a": "note.color.orange", "#188038": "note.color.green",
+  "#1a73e8": "note.color.blue", "#9334e6": "note.color.purple",
 };
 
 function parseDoc(doc: string) {
@@ -114,13 +118,25 @@ function insertImages(editor: Editor, files: File[], runTask: (key: string, work
   return true;
 }
 
+/** A failed save or action: the message scrolls, the buttons below it stay in reach in the smallest note. */
+function NoteAlert({ message, children }: { message: string; children: React.ReactNode }) {
+  return (
+    <div className={styles.alert} role="alert">
+      <p className={styles.alertText}>{message}</p>
+      <div className={styles.alertActions}>{children}</div>
+    </div>
+  );
+}
+
 type Popup = "list" | "color" | "font" | "size" | null;
 
-function Toolbar({ editor }: { editor: Editor }) {
+/** `plainPaper`: no background image behind the text, so the paper colour decides what reads. */
+function Toolbar({ editor, plainPaper }: { editor: Editor; plainPaper: boolean }) {
   const [popup, setPopup] = useState<Popup>(null);
-  const [popupMaxH, setPopupMaxH] = useState(240);
   const toolbarRef = useRef<HTMLDivElement>(null);
   const popupSelection = useRef<{ from: number; to: number; empty: boolean } | null>(null);
+  /** The button that opened the menu, and whether it was pressed with the keyboard. */
+  const opener = useRef<{ button: HTMLButtonElement; keyboard: boolean } | null>(null);
   const s = useEditorState({
     editor,
     selector: ({ editor: e }) => ({
@@ -138,16 +154,33 @@ function Toolbar({ editor }: { editor: Editor }) {
     }),
   });
 
-  // Fit popups into the space above the toolbar and reveal the current choice.
+  // A menu sits above the toolbar, scrolling there when the note is tall enough to show a
+  // useful part of it. A low note gives it the whole note instead, over the toolbar and shelf,
+  // so it never scrolls more than once. The current choice is scrolled into view, and a menu
+  // opened from the keyboard takes the focus there.
   useLayoutEffect(() => {
-    if (!popup || !toolbarRef.current) return;
     const toolbar = toolbarRef.current;
-    const fit = () => setPopupMaxH(Math.max(24, toolbar.getBoundingClientRect().top / uiZoom() - 10));
+    if (!popup || !toolbar) return;
+    const note = toolbar.parentElement!;
+    const menu = toolbar.querySelector<HTMLElement>(`#note-toolbar-${popup}`)!;
+    const fit = () => {
+      const zoom = uiZoom();
+      const bar = toolbar.getBoundingClientRect(), box = note.getBoundingClientRect();
+      const above = Math.max(24, (bar.top - box.top) / zoom - 10);
+      const inPlace = menu.scrollHeight + 2 <= above || above >= 200;
+      menu.style.bottom = inPlace ? "" : `${4 - (box.bottom - bar.bottom) / zoom}px`;
+      menu.style.maxHeight = `${inPlace ? above : box.height / zoom - 8}px`;
+    };
     fit();
-    toolbarRef.current.querySelector(`.${styles.optOn}`)?.scrollIntoView({ block: "center" });
+    // Not scrollIntoView: that could also shift the note, which only hides its overflow.
+    const selected = menu.querySelector<HTMLElement>('[role="option"][aria-selected="true"]');
+    if (selected) menu.scrollTop = selected.offsetTop - (menu.clientHeight - selected.offsetHeight) / 2;
+    if (opener.current?.keyboard) {
+      (menu.querySelector<HTMLElement>(`[aria-selected="true"], .${styles.dot}[aria-pressed="true"]`)
+        ?? menu.querySelector<HTMLElement>("[data-choice]"))?.focus();
+    }
     const observer = new ResizeObserver(fit);
-    observer.observe(toolbar);
-    if (toolbar.parentElement) observer.observe(toolbar.parentElement);
+    for (const element of [toolbar, note, menu]) observer.observe(element);
     window.addEventListener("resize", fit);
     return () => { observer.disconnect(); window.removeEventListener("resize", fit); };
   }, [popup]);
@@ -158,7 +191,12 @@ function Toolbar({ editor }: { editor: Editor }) {
     const onDown = (e: MouseEvent) => {
       if (!toolbarRef.current?.contains(e.target as Node)) setPopup(null);
     };
-    const onKey = (e: KeyboardEvent) => e.key === "Escape" && setPopup(null);
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      // Focus inside the menu goes back to the button that opened it, not to nowhere.
+      if (toolbarRef.current?.querySelector(`#note-toolbar-${popup}`)?.contains(document.activeElement)) opener.current?.button.focus();
+      setPopup(null);
+    };
     window.addEventListener("mousedown", onDown, true);
     window.addEventListener("keydown", onKey, true);
     return () => {
@@ -167,86 +205,122 @@ function Toolbar({ editor }: { editor: Editor }) {
     };
   }, [popup]);
 
-  const btn = (active: boolean, title: string, label: React.ReactNode, run: () => void, cls = "", opens: Popup = null, name = title) => (
+  const btn = (active: boolean, title: string, label: React.ReactNode, run: (event: React.MouseEvent<HTMLButtonElement>) => void, cls = "", opens: Popup = null, name = title) => (
     <button type="button" title={title} aria-label={name} aria-pressed={opens ? undefined : active}
-      aria-description={opens === "font" || opens === "size" ? t("note.tb.applyTip") : undefined}
+      aria-description={opens && opens !== "list" ? t("note.tb.applyTip") : undefined}
       aria-expanded={opens ? popup === opens : undefined} aria-controls={opens ? `note-toolbar-${opens}` : undefined}
       className={`${active ? styles.on : ""} ${cls}`} onMouseDown={(e) => e.preventDefault()}
       onFocus={(e) => e.currentTarget.scrollIntoView({ block: "nearest", inline: "nearest" })} onClick={run}>
       {label}
     </button>
   );
-  const toggle = (p: Popup) => {
+  const toggle = (p: Popup, event: React.MouseEvent<HTMLButtonElement>) => {
     const { from, to, empty } = editor.state.selection;
     popupSelection.current = { from, to, empty };
+    // detail 0 is the keyboard (Enter or Space), which then works inside the menu.
+    opener.current = { button: event.currentTarget, keyboard: event.detail === 0 };
     setPopup((cur) => (cur === p ? null : p));
+  };
+  /** Arrows, Home and End move among a menu's choices; the colour fields keep their own keys.
+   *  Tab past either end closes the menu and goes on from the button that opened it. */
+  const onMenuKey = (event: React.KeyboardEvent<HTMLDivElement>) => {
+    if (event.key === "Tab") {
+      const stops = event.currentTarget.querySelectorAll<HTMLElement>("button:not(:disabled), input:not(:disabled)");
+      if (event.target !== stops[event.shiftKey ? 0 : stops.length - 1]) return;
+      // Backwards ends on that button; forwards the browser moves on from it, the menu gone.
+      if (event.shiftKey) event.preventDefault();
+      opener.current!.button.focus();
+      flushSync(() => setPopup(null));
+      return;
+    }
+    const choices = [...event.currentTarget.querySelectorAll<HTMLElement>("[data-choice]")];
+    const index = choices.indexOf(event.target as HTMLElement);
+    if (index < 0) return;
+    const step = event.key === "ArrowDown" || event.key === "ArrowRight" ? 1 : event.key === "ArrowUp" || event.key === "ArrowLeft" ? -1 : 0;
+    const next = event.key === "Home" ? 0 : event.key === "End" ? choices.length - 1 : step ? (index + step + choices.length) % choices.length : -1;
+    if (next < 0) return;
+    event.preventDefault();
+    choices[next].focus();
   };
   const chain = () => editor.chain().focus();
   /** With no selection, style changes apply to the whole note (then the cursor is restored). */
-  const applyStyle = (run: (c: ReturnType<typeof chain>) => ReturnType<typeof chain>) => {
+  const applyStyle = (run: (c: ChainedCommands) => ChainedCommands) => {
     // A custom colour input legitimately takes focus away from the editor.
     // Restore the selection captured when the popup opened before applying it.
     const { from, to, empty } = popupSelection.current ?? editor.state.selection;
-    if (!empty) run(chain().setTextSelection({ from, to })).run();
-    else run(chain().selectAll()).setTextSelection({ from, to }).run();
+    const start = editor.chain().focus(undefined, { scrollIntoView: false });
+    (empty ? run(start.selectAll()).setTextSelection({ from, to }) : run(start.setTextSelection({ from, to }))).run();
+    // A larger size can push the changed text out of view.
+    scrollToSelection(editor.view, true);
     setPopup(null);
   };
 
   const sizeLabel = s.fontSize ? s.fontSize.replace("px", "") : "14";
   const fontLabel = FONT_FAMILIES.find((f) => f.css === s.fontFamily)?.label;
+  const caret = <Icon name="chevronDown" size={12} />;
+  // Dark paper (Neon, or a dark custom colour) keeps the brighter inks; light papers need darker ones.
+  const paper = popup === "color" ? cssRgbHex(getComputedStyle(editor.view.dom).getPropertyValue("--note-bg")) : null;
+  // On plain paper a colour that all but vanishes into it is not offered, unless the text has it.
+  const inks = (paper && contrastText(paper) === "#FFFFFF" ? TEXT_COLORS_ON_DARK : TEXT_COLORS)
+    .filter((c) => !plainPaper || !paper || c === s.color || contrastRatio(c, paper) >= 2);
 
   return (
-    <div ref={toolbarRef} className={`${styles.toolbar} ${popup ? styles.toolbarPinned : ""}`}>
-      <div className={styles.toolbarControls}>
+    <div ref={toolbarRef} className={`${styles.toolbar} ${popup ? styles.toolbarPinned : ""}`} onBlur={(event) => {
+      // Focus moving on to something else, such as back into the text, leaves no menu behind.
+      const next = event.relatedTarget as Node | null;
+      if (next && !event.currentTarget.contains(next)) setPopup(null);
+    }}>
+      <div ref={sidewaysWheel} className={styles.toolbarControls}>
       {btn(s.bold, t("note.tb.bold"), <b>B</b>, () => chain().toggleBold().run())}
       {btn(s.italic, t("note.tb.italic"), <i>I</i>, () => chain().toggleItalic().run())}
       {btn(s.underline, t("note.tb.underline"), <u>U</u>, () => chain().toggleUnderline().run())}
       {btn(s.strike, t("note.tb.strike"), <s>S</s>, () => chain().toggleStrike().run())}
       <span className={styles.sep} />
-      {btn(s.task, t("note.tb.task"), "☑", () => chain().toggleTaskList().run())}
+      {btn(s.task, t("note.tb.task"), <Icon name="checklist" />, () => chain().toggleTaskList().run())}
       {btn(
         popup === "list" || s.bullet || s.ordered,
         `${t("note.tb.bullet")} / ${t("note.tb.ordered")}`,
         <>
-          <span aria-hidden="true">{s.ordered ? "1." : "≡"}</span>
-          <span className={styles.caret} aria-hidden="true">▾</span>
+          <Icon name={s.ordered ? "numbers" : "bullets"} />
+          {caret}
         </>,
-        () => toggle("list"),
+        (event) => toggle("list", event),
         styles.dropBtn,
         "list",
       )}
       <span className={styles.sep} />
       {btn(
         popup === "color" || s.highlight,
-        `${t("note.tb.color.title")} / ${t("note.tb.highlight")}`,
+        `${t("note.tb.color.title")} / ${t("note.tb.highlight")} · ${t("note.tb.applyTip")}`,
         <>
           <span className={styles.aa} aria-hidden="true">A</span>
-          <span className={styles.caret} aria-hidden="true">▾</span>
+          {caret}
         </>,
-        () => toggle("color"),
+        (event) => toggle("color", event),
         styles.dropBtn,
         "color",
+        `${t("note.tb.color.title")} / ${t("note.tb.highlight")}`,
       )}
       {btn(
         popup === "font",
-        `${t("note.tb.fontFamily")}${fontLabel ? `: ${fontLabel}` : ""} — ${t("note.tb.applyTip")}`,
+        `${t("note.tb.fontFamily")}${fontLabel ? `: ${fontLabel}` : ""} · ${t("note.tb.applyTip")}`,
         <>
-          <span aria-hidden="true" style={s.fontFamily ? { fontFamily: s.fontFamily } : undefined}>가</span>
-          <span className={styles.caret} aria-hidden="true">▾</span>
+          <span aria-hidden="true" style={s.fontFamily ? { fontFamily: s.fontFamily } : undefined}>{t("note.tb.fontSample")}</span>
+          {caret}
         </>,
-        () => toggle("font"),
+        (event) => toggle("font", event),
         styles.dropBtn,
         "font",
         `${t("note.tb.fontFamily")}: ${fontLabel || s.fontFamily || t("note.tb.fontFamilyDefault")}`,
       )}
       {btn(
         popup === "size",
-        `${t("note.tb.fontSize")} — ${t("note.tb.applyTip")}`,
+        `${t("note.tb.fontSize")} · ${t("note.tb.applyTip")}`,
         <>
           {sizeLabel}
-          <span className={styles.caret} aria-hidden="true">▾</span>
+          {caret}
         </>,
-        () => toggle("size"),
+        (event) => toggle("size", event),
         styles.dropBtn,
         "size",
         `${t("note.tb.fontSize")}: ${sizeLabel}`,
@@ -254,13 +328,14 @@ function Toolbar({ editor }: { editor: Editor }) {
       </div>
 
       {popup === "list" && (
-        <div id="note-toolbar-list" aria-label={`${t("note.tb.bullet")} / ${t("note.tb.ordered")}`} className={`${styles.popup} ${styles.list} ${styles.sizeList}`} style={{ maxHeight: popupMaxH }} onMouseDown={(e) => e.preventDefault()} role="listbox">
-          {[
-            { active: s.bullet, label: `•  ${t("note.tb.bullet")}`, run: () => chain().toggleBulletList().run() },
-            { active: s.ordered, label: `1.  ${t("note.tb.ordered")}`, run: () => chain().toggleOrderedList().run() },
-          ].map((o) => (
+        <div id="note-toolbar-list" aria-label={`${t("note.tb.bullet")} / ${t("note.tb.ordered")}`} className={`${styles.popup} ${styles.list} ${styles.listMenu}`} onKeyDown={onMenuKey} onMouseDown={(e) => e.preventDefault()} role="listbox">
+          {([
+            { active: s.bullet, icon: "bullets", label: t("note.tb.bullet"), run: () => chain().toggleBulletList().run() },
+            { active: s.ordered, icon: "numbers", label: t("note.tb.ordered"), run: () => chain().toggleOrderedList().run() },
+          ] as const).map((o) => (
             <button
-              key={o.label}
+              key={o.icon}
+              data-choice
               type="button"
               role="option"
               aria-selected={o.active}
@@ -270,36 +345,40 @@ function Toolbar({ editor }: { editor: Editor }) {
                 setPopup(null);
               }}
             >
-              <span className={styles.check}>{o.active ? "✓" : ""}</span>
+              <span className={styles.check}>{o.active && <Icon name="check" size={12} />}</span>
+              <Icon name={o.icon} />
               {o.label.replace(/ \(.*\)$/, "")}
             </button>
           ))}
         </div>
       )}
       {popup === "color" && (
-        <div id="note-toolbar-color" role="group" aria-label={t("note.tb.color")} className={`${styles.popup} ${styles.colorPopup}`} style={{ maxHeight: popupMaxH }} onMouseDown={(e) => {
+        <div id="note-toolbar-color" role="group" aria-labelledby="note-toolbar-color-name" className={`${styles.popup} ${styles.colorPopup}`} onKeyDown={onMenuKey} onMouseDown={(e) => {
           if (!(e.target instanceof HTMLInputElement)) e.preventDefault();
         }}>
-          <button
-            type="button"
-            aria-pressed={s.highlight}
-            className={`${styles.highlightBtn} ${s.highlight ? styles.optOn : ""}`}
-            onClick={() => {
-              chain().toggleHighlight().run();
-              setPopup(null);
-            }}
-          >
-            <span className={styles.hlSwatch} /> {t("note.tb.highlight")}
-          </button>
+          {/* The highlighter shares the heading's row, so a low note shows both without scrolling. */}
+          <div className={styles.popupHead}>
+            <p id="note-toolbar-color-name" className={styles.popupName}>{t("note.tb.color")}</p>
+            <button
+              data-choice
+              type="button"
+              aria-pressed={s.highlight}
+              className={styles.highlightBtn}
+              onClick={() => {
+                chain().toggleHighlight().run();
+                setPopup(null);
+              }}
+            >
+              <span className={styles.hlSwatch} /> {t("note.tb.highlight")}
+            </button>
+          </div>
           <div className={styles.colors}>
-            {TEXT_COLORS.map((c) => (
-              <button key={c} type="button" title={`${t("note.tb.color")}: ${t(TEXT_COLOR_LABELS[c])}`}
+            {inks.map((c) => (
+              <button key={c} data-choice type="button" title={`${t("note.tb.color")}: ${t(TEXT_COLOR_LABELS[c])}`}
                 aria-label={`${t("note.tb.color")}: ${t(TEXT_COLOR_LABELS[c])}`} aria-pressed={s.color === c}
                 className={styles.dot} style={{ background: c }} onClick={() => applyStyle((x) => x.setColor(c))} />
             ))}
-            <button type="button" title={t("note.tb.clearColor")} aria-label={t("note.tb.clearColor")} className={styles.dotClear} onClick={() => applyStyle((x) => x.unsetColor())}>
-              ⌀
-            </button>
+            <button data-choice type="button" title={t("note.tb.clearColor")} aria-label={t("note.tb.clearColor")} className={styles.dotClear} onClick={() => applyStyle((x) => x.unsetColor())} />
           </div>
           <ColorPicker
             label={t("color.custom")}
@@ -309,12 +388,13 @@ function Toolbar({ editor }: { editor: Editor }) {
         </div>
       )}
       {popup === "font" && (
-        <div id="note-toolbar-font" aria-label={t("note.tb.fontFamily")} className={`${styles.popup} ${styles.list}`} style={{ maxHeight: popupMaxH }} onMouseDown={(e) => e.preventDefault()} role="listbox">
+        <div id="note-toolbar-font" aria-label={t("note.tb.fontFamily")} className={`${styles.popup} ${styles.list}`} onKeyDown={onMenuKey} onMouseDown={(e) => e.preventDefault()} role="listbox">
           {[{ label: t("note.tb.fontFamilyDefault"), css: "" }, ...FONT_FAMILIES].map((f) => {
             const active = (s.fontFamily ?? "") === f.css;
             return (
               <button
                 key={f.css || "default"}
+                data-choice
                 type="button"
                 role="option"
                 aria-selected={active}
@@ -322,7 +402,7 @@ function Toolbar({ editor }: { editor: Editor }) {
                 style={f.css ? { fontFamily: f.css } : undefined}
                 onClick={() => applyStyle((c) => (f.css ? c.setFontFamily(f.css) : c.unsetFontFamily()))}
               >
-                <span className={styles.check}>{active ? "✓" : ""}</span>
+                <span className={styles.check}>{active && <Icon name="check" size={12} />}</span>
                 {f.label}
               </button>
             );
@@ -330,20 +410,21 @@ function Toolbar({ editor }: { editor: Editor }) {
         </div>
       )}
       {popup === "size" && (
-        <div id="note-toolbar-size" aria-label={t("note.tb.fontSize")} className={`${styles.popup} ${styles.list} ${styles.sizeList}`} style={{ maxHeight: popupMaxH }} onMouseDown={(e) => e.preventDefault()} role="listbox">
+        <div id="note-toolbar-size" aria-label={t("note.tb.fontSize")} className={`${styles.popup} ${styles.list} ${styles.sizeList}`} onKeyDown={onMenuKey} onMouseDown={(e) => e.preventDefault()} role="listbox">
           {FONT_SIZES.map((px) => {
             const value = px ? `${px}px` : null;
             const active = s.fontSize === value;
             return (
               <button
                 key={px ?? "default"}
+                data-choice
                 type="button"
                 role="option"
                 aria-selected={active}
                 className={active ? styles.optOn : ""}
                 onClick={() => applyStyle((c) => (value ? c.setFontSize(value) : c.unsetFontSize()))}
               >
-                <span className={styles.check}>{active ? "✓" : ""}</span>
+                <span className={styles.check}>{active && <Icon name="check" size={12} />}</span>
                 {px ? `${px}px` : t("note.tb.fontDefault")}
               </button>
             );
@@ -379,6 +460,10 @@ export default function Note({ id, themeVersion }: { id: number; themeVersion: n
   const lockBusy = useRef(false);
   /** Whether the note was locked when the current click sequence began. */
   const armed = useRef(false);
+  /** A click on a locked note's padlock does nothing by itself: the note then says how to unlock. */
+  const [lockHint, setLockHint] = useState(false);
+  const lockHintTimer = useRef<number | undefined>(undefined);
+  useEffect(() => () => window.clearTimeout(lockHintTimer.current), []);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [loadFailed, setLoadFailed] = useState(false);
@@ -419,7 +504,7 @@ export default function Note({ id, themeVersion }: { id: number; themeVersion: n
       try {
         await api.noteDraftPut(id, nativeSession.current, revision, draft);
       } catch (error) {
-        setSaveError(`${t("note.draftUnavailable")} ${errorText(error)}`);
+        setSaveError(`${t("note.draftUnavailable")} ${errorReason(error)}`);
         throw error;
       }
     });
@@ -532,6 +617,7 @@ export default function Note({ id, themeVersion }: { id: number; themeVersion: n
         const pos = view.posAtCoords({ left: event.clientX, top: event.clientY })?.pos;
         return editorRef.current ? insertImages(editorRef.current, files, runImageTask, pos) : false;
       },
+      handleScrollToSelection: (view) => scrollToSelection(view),
     },
   });
   editorRef.current = editor;
@@ -825,6 +911,8 @@ export default function Note({ id, themeVersion }: { id: number; themeVersion: n
   /** Turns the edit lock on or off. What was typed is saved before the note is locked, so a
    *  locked note never holds unsaved text. Resolves to whether the change was stored. */
   const setLock = async (next: boolean) => {
+    window.clearTimeout(lockHintTimer.current);
+    setLockHint(false);
     if (lockBusy.current || !ready.current || activeFlush.current !== null) return false;
     lockBusy.current = true;
     setActionError(null);
@@ -883,6 +971,14 @@ export default function Note({ id, themeVersion }: { id: number; themeVersion: n
     // detail 0 is the keyboard, which has no double-click: it switches the lock both ways.
     if (e.detail === 0) void setLock(!locked);
     else if (e.detail === 1 && !armed.current) void setLock(true);
+    else if (e.detail === 1) {
+      // Only a double-click unlocks. A click that does not become one is told so.
+      window.clearTimeout(lockHintTimer.current);
+      lockHintTimer.current = window.setTimeout(() => {
+        setLockHint(true);
+        lockHintTimer.current = window.setTimeout(() => setLockHint(false), 3000);
+      }, 500);
+    }
   };
   const blockWhenLocked = (e: React.DragEvent) => {
     if (!locked) return;
@@ -965,7 +1061,7 @@ export default function Note({ id, themeVersion }: { id: number; themeVersion: n
       {!hideBackground && <BackgroundLayer note={note} opacity={opacity} />}
       <div className={styles.bar} data-tauri-drag-region title={locked ? t("note.lockedTip") : snap ? t("note.snapHint") : undefined} onDoubleClick={(e) => e.preventDefault()}>
         {/* The field is only as wide as its text, so the rest of the bar stays free for dragging. */}
-        <span className={styles.titleBox} data-value={title || (locked ? "" : t("note.titlePlaceholder"))} data-empty={!title || undefined} data-tauri-drag-region={locked || undefined}>
+        <span className={styles.titleBox} data-value={title || (locked ? "" : t("note.titlePlaceholder"))} data-empty={!title || undefined} data-tauri-drag-region={locked || undefined} title={title || undefined}>
           <input
             className={styles.title}
             size={1}
@@ -994,19 +1090,19 @@ export default function Note({ id, themeVersion }: { id: number; themeVersion: n
         {!locked && (pinned || note?.alwaysOnTop) && (
           <span className={styles.chip} data-tauri-drag-region data-note-place={pinned ? "desk" : "top"}
             title={t(pinned ? "note.panel.placeDeskHint" : "note.panel.placeTopHint")}>
-            <WindowControlIcon kind={pinned ? "magnet" : "top"} />
+            <Icon name={pinned ? "desk" : "top"} size={13} />
             <span>{t(pinned ? "note.panel.placeDesk" : "note.panel.placeTop")}</span>
           </span>
         )}
         <button type="button" className={styles.lock} disabled={!note} aria-pressed={locked}
           title={t(locked ? "note.lockedTip" : "note.lockTip")} aria-label={t("note.lock")} onClick={onLockClick}>
-          <WindowControlIcon kind="lock" />
+          <Icon name={locked ? "lock" : "unlock"} />
         </button>
         {!locked && <>
         {/* The list of every note, hidden ones included: people looked for it on the note itself. */}
         <button type="button" className={styles.library} title={t("note.library")} aria-label={t("note.library")}
           onClick={() => runAction(api.openPanel("library"))}>
-          <WindowControlIcon kind="library" />
+          <Icon name="library" />
         </button>
         <button
           type="button"
@@ -1019,56 +1115,59 @@ export default function Note({ id, themeVersion }: { id: number; themeVersion: n
           onPointerDown={() => { panelOpenAtPress.current = panelOpen; }}
           onClick={(e) => togglePanel(e.detail > 0)}
         >
-          <WindowControlIcon kind="settings" />
+          <Icon name="settings" />
           <span>{t("note.settings")}</span>
         </button>
-        <button type="button" title={t("note.hideTip")} aria-label={t("note.hideTip")} onClick={hide}><WindowControlIcon kind="close" /></button>
+        <button type="button" title={t("note.hideTip")} aria-label={t("note.hideTip")} onClick={hide}><Icon name="close" /></button>
         </>}
       </div>
 
-      {actionError && (
-        <div className={styles.saveError} role="alert">
-          <span>{actionError}</span>
-          <button type="button" onClick={() => setActionError(null)}>{t("common.dismiss")}</button>
-        </div>
-      )}
-      {surfaceError && (
-        <div className={styles.saveError} role="alert">
-          <span>{surfaceError}</span>
-          <button type="button" onClick={() => setSurfaceRetry((previous) => previous + 1)}>{t("common.retry")}</button>
-        </div>
-      )}
+      {/* The failed save comes first: of several messages, its Retry must never be the one squeezed out. */}
       {saveError && (
-        <div className={styles.saveError} role="alert">
-          <span>{saveError}</span>
-          <button type="button" onClick={() => void (async () => {
+        <NoteAlert message={saveError}>
+          <button type="button" className={styles.primary} onClick={() => void (async () => {
             if (!ready.current) await reloadRef.current?.();
             await flush();
             setSaveError(null);
           })().catch((error) => setSaveError(saveFailure(error)))}>{t("note.retrySave")}</button>
-        </div>
+        </NoteAlert>
+      )}
+      {actionError && (
+        <NoteAlert message={actionError}>
+          <button type="button" onClick={() => setActionError(null)}>{t("common.dismiss")}</button>
+        </NoteAlert>
+      )}
+      {surfaceError && (
+        <NoteAlert message={surfaceError}>
+          <button type="button" className={styles.primary} onClick={() => setSurfaceRetry((previous) => previous + 1)}>{t("common.retry")}</button>
+        </NoteAlert>
       )}
       {imageFailures.length > 0 && (
-        <div className={styles.saveError} role="alert">
-          <span>{imageFailures.map((key) => t("note.uploadFailed", { name: key.split(":").slice(1).join(":") })).join(" · ")}</span>
-          <button type="button" onClick={() => void session.retryTasks().then(() => flush()).catch(() => {}).finally(() => setImageFailures(session.failedTasks))}>{t("note.retryImages")}</button>
+        <NoteAlert message={imageFailures.map((key) => t("note.uploadFailed", { name: key.split(":").slice(1).join(":") })).join(" · ")}>
+          <button type="button" className={styles.primary} onClick={() => void session.retryTasks().then(() => flush()).catch(() => {}).finally(() => setImageFailures(session.failedTasks))}>{t("note.retryImages")}</button>
           <button type="button" onClick={() => { session.discardFailedTasks(); setImageFailures([]); setSaveError(null); }}>{t("note.discardImages")}</button>
-        </div>
+        </NoteAlert>
       )}
       {/* Background persistence must not insert/remove a row above the editor on
           each keystroke. Only a close/flush that freezes editing needs progress. */}
       {frozen && <div className={styles.saveState} role="status">{t("note.saving")}</div>}
       {draftRecovered && !frozen && <div className={styles.saveState} role="status">{t("note.draftRecovered")}</div>}
+      {/* Laid over the first lines, so they do not move while it shows. */}
+      {locked && lockHint && (
+        <div className={styles.lockHint}>
+          <div className={styles.saveState} role="status">{t("note.lockedTip")}</div>
+        </div>
+      )}
 
       {imgMenu && (
         <div className={`${styles.menu} ${styles.imgMenu}`} style={{ left: imgMenu.x, top: imgMenu.y }} onMouseDown={(e) => e.stopPropagation()}>
-          <button type="button" className={styles.mi} onClick={() => imageToBackground(false)}><IconLabel text={t("note.img.setBackground")} /></button>
-          <button type="button" className={styles.mi} onClick={() => imageToBackground(true)}><IconLabel text={t("note.img.moveToBackground")} /></button>
+          <button type="button" className={styles.mi} onClick={() => imageToBackground(false)}>{t("note.img.setBackground")}</button>
+          <button type="button" className={styles.mi} onClick={() => imageToBackground(true)}>{t("note.img.moveToBackground")}</button>
         </div>
       )}
 
       <EditorContent editor={editor} className={styles.body} onContextMenu={onBodyContextMenu} />
-      {editor && !locked && <Toolbar editor={editor} />}
+      {editor && !locked && <Toolbar editor={editor} plainPaper={!hasBg} />}
       {note && !locked && <ItemShelf noteId={id} onError={setActionError} />}
     </div>
   );

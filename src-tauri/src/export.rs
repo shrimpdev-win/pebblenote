@@ -2204,7 +2204,7 @@ mod tests {
             format!(r#"{{"type":"doc","content":[{{"type":"image","content":[],"attrs":{{"src":"http://mmblob.localhost/orig/{h1}"}}}}]}}"#),
             // Duplicate keys (last-wins DOM fallback)
             format!(r#"{{"type":"doc","content":[{{"type":"image","attrs":{{"src":"http://mmblob.localhost/orig/{h1}"}}}}],"content":[{{"type":"paragraph"}}]}}"#),
-            format!(r#"{{"type":"doc","content":[{{"type":"paragraph","content":[{{"type":"text","text":"x"}}]}}],"type":"doc"}}"#),
+            r#"{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"x"}]}],"type":"doc"}"#.to_string(),
             // Invalid cases
             "{}".into(),
             "[]".into(),

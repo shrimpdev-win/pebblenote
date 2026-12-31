@@ -120,7 +120,7 @@ for (const language of ["en", "ko"]) {
   });
 }
 
-test("minimum note preserves editing space and fits the font popup above its toolbar", async ({ page }, testInfo) => {
+test("minimum note preserves editing space and fits the font popup inside the note", async ({ page }, testInfo) => {
   await page.setViewportSize({ width: 200, height: 160 });
   await openApp(page, "note-1", { fontSize: 20 });
   const body = await geometry(page, ".tiptap >> ..");
@@ -178,6 +178,13 @@ test("library keeps a failed rename for retry and exposes keyboard dismissal and
   await expect(page.locator("aside button").nth(2)).toHaveAttribute("aria-current", "page");
 });
 
+/** Permanent deletions that reached the mocked backend. */
+const purgeCalls = (page: Page) => page.evaluate(() => {
+  // openApp installs `__mock` on the window; it has no declared type.
+  const { __mock: mock } = window as unknown as { __mock: { calls: { cmd: string }[] } };
+  return mock.calls.filter((call) => call.cmd === "note_purge");
+});
+
 test("library permanent deletion can be cancelled without an IPC mutation", async ({ page }) => {
   await openApp(page, "library");
   await page.evaluate(() => {
@@ -191,13 +198,33 @@ test("library permanent deletion can be cancelled without an IPC mutation", asyn
   await page.locator("aside button").nth(4).click();
   const card = page.getByRole("article");
   await card.focus();
-  await card.getByRole("button", { name: "Delete permanently", exact: true }).click();
-  await expect(card.getByRole("button", { name: "Confirm permanent deletion", exact: true })).toBeVisible();
-  const cancel = card.getByRole("button", { name: "Cancel", exact: true });
-  await cancel.focus();
+  const purge = card.getByRole("button", { name: "Delete permanently", exact: true });
+  await purge.click();
+  const dialog = page.getByRole("alertdialog");
+  await expect(dialog).toContainText("Permanently delete 1 note?");
+  await expect(dialog.getByRole("button", { name: "Cancel", exact: true })).toBeFocused();
   await page.keyboard.press("Enter");
-  await expect(card.getByRole("button", { name: "Confirm permanent deletion", exact: true })).toHaveCount(0);
-  expect(await page.evaluate(() => (window as any).__mock.calls.filter((call: any) => call.cmd === "note_purge"))).toEqual([]);
+  await expect(dialog).toHaveCount(0);
+  await expect(purge).toBeFocused();
+  expect(await purgeCalls(page)).toEqual([]);
+});
+
+test("library double-click on permanent delete never deletes", async ({ page }) => {
+  await openApp(page, "library", { note: { deletedAt: 1 } });
+  await page.locator("aside button").nth(4).click();
+  const card = page.getByRole("article");
+  await card.focus();
+  await card.getByRole("button", { name: "Delete permanently", exact: true }).dblclick();
+  const dialog = page.getByRole("alertdialog");
+  await expect(dialog).toBeVisible();
+  // Wherever the confirm button lands, the second click of a double click must not press it.
+  const box = (await dialog.getByRole("button", { name: "Delete 1 note permanently", exact: true }).boundingBox())!;
+  await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+  await page.mouse.down({ clickCount: 2 });
+  await page.mouse.up({ clickCount: 2 });
+  await expect(dialog).toBeVisible();
+  await expect(card).toHaveCount(1);
+  expect(await purgeCalls(page)).toEqual([]);
 });
 
 for (const theme of ["fluent", "paper", "neon", "aurora", "pop"]) {
@@ -295,7 +322,7 @@ test("settings report a folder-open failure without an unhandled rejection", asy
   expect(errors).toEqual([]);
 });
 
-test("settings keep failed deletion confirmation and prevent duplicate pending deletion requests", async ({ page }) => {
+test("settings close the confirmation after a failed deletion and prevent duplicate pending deletion requests", async ({ page }) => {
   const errors: string[] = [];
   page.on("pageerror", (error) => errors.push(error.message));
   await openApp(page, "settings");
@@ -314,15 +341,17 @@ test("settings keep failed deletion confirmation and prevent duplicate pending d
   // Clearing history sits in the danger group of the clipboard history section.
   await page.locator("nav button").nth(2).click();
   await page.getByRole("button", { name: "Delete all", exact: true }).click();
-  const confirm = page.getByRole("button", { name: "Delete", exact: true });
+  // Its label reads "Loading…" while the deletion is pending.
+  const confirm = page.getByRole("alertdialog").getByRole("button").last();
+  await expect(confirm).toHaveText("Delete");
   await confirm.evaluate((element: HTMLButtonElement) => { element.click(); element.click(); });
   await expect(confirm).toBeDisabled();
   expect(await page.evaluate(() => (window as any).__auditClearCalls)).toEqual([{ includePinned: true }]);
   await page.evaluate(() => (window as any).__auditRejectClear());
   await expect(page.getByRole("status")).toContainText("injected_delete_error");
-  await expect(confirm).toBeEnabled();
-  await page.getByRole("button", { name: "Cancel", exact: true }).click();
-  await expect(page.getByRole("button", { name: "Delete all", exact: true })).toBeVisible();
+  // The dialog closes so the error behind it can be read, and focus returns to its opener.
+  await expect(page.getByRole("alertdialog")).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Delete all", exact: true })).toBeFocused();
   expect(errors).toEqual([]);
 });
 

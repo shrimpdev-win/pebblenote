@@ -1,5 +1,10 @@
-.bar { display: flex; flex: none; flex-wrap: wrap; align-items: center; gap: 6px; padding: 6px 16px 10px; font-size: 12px; color: var(--text); }
+.bar { display: flex; flex: none; flex-wrap: wrap; align-items: center; gap: 6px; padding: 6px 20px 10px; font-size: 12px; color: var(--text); }
 .bar button { min-height: 28px; border: 1px solid var(--line-strong); border-radius: var(--radius-btn); background: var(--input-bg); color: var(--text); padding: 4px 8px; font: inherit; cursor: pointer; }
 .bar button:hover { background: linear-gradient(var(--hover), var(--hover)), var(--input-bg); }
 .bar button:disabled { opacity: .5; cursor: default; }
+.bar button:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+/* Callers mark an action that removes things with `data-danger`; they place it last. */
+.bar button[data-danger] { color: var(--danger-text); }
+/* Holds its width from "0 selected" to a two-digit count, so the buttons do not move. */
+.count { min-width: 6em; font-variant-numeric: tabular-nums; }
 .actions { display: flex; flex-wrap: wrap; gap: 6px; border: 0; padding: 0; margin: 0; min-width: 0; }

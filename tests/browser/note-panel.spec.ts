@@ -31,7 +31,7 @@ test("the popup is titled, and Close and Escape both close it", async ({ page })
   await page.keyboard.press("Escape");
   await expect.poll(() => calls(page, "note_panel_close")).toHaveLength(2);
   // Escape typed into a field of the popup closes it as well.
-  await button(page, "Pick another colour").click();
+  await button(page, "Pick another color").click();
   await page.getByRole("textbox", { name: "Custom color", exact: true }).press("Escape");
   await expect.poll(() => calls(page, "note_panel_close")).toHaveLength(3);
   expect(await patches(page)).toEqual([]);
@@ -49,12 +49,12 @@ test("each paper colour swatch sends its colour and becomes the selected one", a
     expect((await saved(page)).color).toBe(id);
   }
   expect(await patches(page)).toEqual(colors.map(([, id]) => ({ color: id })));
-  await expect(button(page, "Pick another colour")).toHaveAttribute("aria-pressed", "false");
+  await expect(button(page, "Pick another color")).toHaveAttribute("aria-pressed", "false");
 });
 
 test("Pick another colour reveals the custom colour field and applies a HEX colour", async ({ page }) => {
   await openApp(page, "notepanel-1", { note: { color: "blue" } });
-  const open = button(page, "Pick another colour");
+  const open = button(page, "Pick another color");
   const picker = page.getByRole("group", { name: "Custom color", exact: true });
   await expect(open).toHaveAttribute("aria-expanded", "false");
   await expect(picker).toHaveCount(0);
@@ -529,27 +529,44 @@ for (const [result, role, message] of [
   });
 }
 
-test("Delete asks once more before it deletes, by mouse or keyboard, and App settings opens the settings window", async ({ page }) => {
+test("Delete asks in a dialog before it moves the note to the trash, and App settings opens the settings window", async ({ page }) => {
   await openApp(page, "notepanel-1");
   const footer = page.locator("[data-note-panel] footer");
-  await footer.getByRole("button", { name: "Delete", exact: true }).click();
-  const confirm = footer.getByRole("button", { name: "Delete this note? (It will be moved to the trash)", exact: true });
-  await expect(confirm).toBeVisible();
-  await expect(footer.getByRole("button", { name: "Delete", exact: true })).toHaveCount(0);
+  const remove = footer.getByRole("button", { name: "Delete", exact: true });
+  const dialog = page.getByRole("alertdialog", { name: "Move this note to the trash?" });
+  await remove.click();
+  await expect(dialog).toContainText("You can restore it from the note library within 30 days.");
+  // Cancel is where the focus starts, and Escape leaves the dialog, not the popup.
+  await expect(dialog.getByRole("button", { name: "Cancel", exact: true })).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(dialog).toHaveCount(0);
+  await expect(remove).toBeFocused();
   expect(await calls(page, "note_delete")).toEqual([]);
-  // Doing anything else withdraws the question.
-  await button(page, "Blue").click();
-  await expect(confirm).toHaveCount(0);
-  expect(await calls(page, "note_delete")).toEqual([]);
+  expect(await calls(page, "note_panel_close")).toEqual([]);
 
   await footer.getByRole("button", { name: "App settings", exact: true }).click();
   await expect.poll(() => calls(page, "open_panel")).toEqual([{ panel: "settings" }]);
 
-  const remove = footer.getByRole("button", { name: "Delete", exact: true });
-  await remove.focus();
+  // A failed delete closes the dialog and says why; the note stays.
+  await page.evaluate(() => {
+    const target = window as unknown as { __TAURI_INTERNALS__: { invoke: (cmd: string, args?: unknown) => Promise<unknown> } };
+    const invoke = target.__TAURI_INTERNALS__.invoke.bind(target.__TAURI_INTERNALS__);
+    let failed = false;
+    target.__TAURI_INTERNALS__.invoke = async (cmd, args) => {
+      if (cmd === "note_delete" && !failed) { failed = true; throw new Error("injected_delete_error"); }
+      return invoke(cmd, args);
+    };
+  });
+  await remove.click();
+  await dialog.getByRole("button", { name: "Move to trash", exact: true }).click();
+  await expect(page.getByRole("alert")).toContainText("injected_delete_error");
+  await expect(dialog).toHaveCount(0);
+  await expect(remove).toBeFocused();
+  expect(await calls(page, "note_panel_close")).toEqual([]);
+
   await page.keyboard.press("Enter");
-  await expect(confirm).toBeFocused();
-  expect(await calls(page, "note_delete")).toEqual([]);
+  await page.keyboard.press("Tab");
+  await expect(dialog.getByRole("button", { name: "Move to trash", exact: true })).toBeFocused();
   await page.keyboard.press("Enter");
   await expect.poll(() => calls(page, "note_delete")).toEqual([{ id: 1 }]);
   await expect.poll(() => calls(page, "note_panel_close")).toHaveLength(1);
@@ -634,13 +651,12 @@ for (const fontSize of [13, 20]) {
   });
 }
 
-/** Everything expanded: custom colour, a gallery, several-image mode, More, a status line and the delete question. */
+/** Everything expanded: custom colour, a gallery, several-image mode, More and a status line. */
 async function openEverything(page: Page) {
   await page.locator('[class*="_swatches_"] button[aria-expanded]').click();
   await openPanelMore(page);
   await page.locator('[class*="_tiles_"] button').nth(4).click();
   await expect(page.getByRole("status")).toBeVisible();
-  await page.locator("[data-note-panel] footer button").first().click();
 }
 
 /** Layout defects of the popup at its current size, as readable strings. */
@@ -786,6 +802,16 @@ for (const fontSize of [13, 20]) for (const mode of ["light", "dark"] as const) 
     await testInfo.attach("contrast.json", { body: JSON.stringify(contrast, null, 2), contentType: "application/json" });
     expect(contrast.length).toBeGreaterThan(30);
     expect(contrast.filter((entry) => entry.ratio < 4.5)).toEqual([]);
+    // The delete question fits the window with both answers in reach.
+    await page.locator("[data-note-panel] footer button").first().click();
+    const question = page.getByRole("alertdialog");
+    for (const answer of await question.getByRole("button").all()) await answer.click({ trial: true });
+    expect(await question.evaluate((dialog) => {
+      const box = dialog.getBoundingClientRect();
+      return box.left >= 0 && box.top >= 0 && box.right <= innerWidth + 0.5 && box.bottom <= innerHeight + 0.5 && dialog.scrollWidth <= dialog.clientWidth + 1;
+    })).toBe(true);
+    expect((await textContrast(page)).filter((entry) => entry.ratio < 4.5)).toEqual([]);
+    await page.keyboard.press("Escape");
     // An error is as readable as a confirmation.
     await page.evaluate(() => { (window as any).__mock.matchSize = "noRoom"; });
     await page.locator('[class*="_tiles_"] button').nth(4).click();
@@ -816,7 +842,7 @@ for (const appearance of [
     // A colour of one's own can be dark or light.
     for (const hex of ["#031523", "#FFCC99"]) {
       await page.evaluate((color) => (window as any).__TAURI_INTERNALS__.invoke("note_patch", { id: 1, patch: { color } }), hex);
-      const [measured] = await tick("Pick another colour");
+      const [measured] = await tick("Pick another color");
       expect(measured.ratio, `${hex}: ${measured.color} on ${measured.background}`).toBeGreaterThanOrEqual(4.5);
     }
   });
@@ -825,7 +851,7 @@ for (const appearance of [
 test("Tab reaches every control in reading order, and Space toggles a switch", async ({ page }) => {
   await routeImages(page);
   await openApp(page, "notepanel-1", { note: { bgHash: a }, settings: { noteBackgrounds: [a, b] } });
-  await button(page, "Pick another colour").click();
+  await button(page, "Pick another color").click();
   await openPanelMore(page);
   // Start from the top of the window, as when the popup opens.
   await page.getByRole("heading", { level: 1 }).click();
@@ -837,7 +863,7 @@ test("Tab reaches every control in reading order, and Space toggles a switch", a
   });
   const expected = [
     "Close",
-    "Yellow", "Blue", "Pink", "Green", "Purple", "Gray", "Pick another colour",
+    "Yellow", "Blue", "Pink", "Green", "Purple", "Gray", "Pick another color",
     "Open Custom color color picker", "Custom color", "Apply",
     "None", "Saved background 1", "Saved background 2", "Choose image file…",
     "Paper strength", "More",

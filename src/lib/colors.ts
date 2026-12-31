@@ -99,6 +99,7 @@ export function noteColorStyle(color: NoteColor | string): CSSProperties {
     };
     Object.assign(style, {
       "--note-text": ink,
+      "--note-accent": ink,
       "--note-bar-text": ink,
       "--note-title-hover": surface(ink, 0.12),
       "--note-hover": surface("#000000", 0.08),

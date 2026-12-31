@@ -201,8 +201,7 @@ pub async fn note_panel_toggle(app: AppHandle, state: tauri::State<'_, AppState>
     }
     let note = app.get_webview_window(&crate::stickies::label(id))
         .ok_or_else(|| AppError::Other(crate::i18n::t("err.noteNotFound")))?;
-    let font: u32 = settings::get_or(&*state.pool.get()?, settings::FONT_SIZE, settings::DEFAULT_FONT_SIZE)?;
-    let zoom = f64::from(font) / f64::from(settings::DEFAULT_FONT_SIZE);
+    let zoom = settings::text_zoom(&*state.pool.get()?)?;
     let size = (INITIAL.0 * zoom, INITIAL.1 * zoom);
     let window = WebviewWindowBuilder::new(&app, &mine, WebviewUrl::App("index.html".into()))
         .title(crate::i18n::t("title.notePanel"))

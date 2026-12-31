@@ -1,11 +1,14 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useId, useRef } from "react";
 import { useT } from "../i18n";
+import { trapTab } from "./focusTrap";
 import styles from "./ConfirmDialog.module.css";
 
+/** Asks before something that cannot be undone. Focus starts on Cancel and returns to the opener. */
 export function ConfirmDialog({ title, message, confirmLabel, busy, onCancel, onConfirm }: {
   title: string; message: string; confirmLabel: string; busy: boolean; onCancel: () => void; onConfirm: () => void;
 }) {
   const t = useT();
+  const id = useId();
   const panel = useRef<HTMLDivElement>(null);
   const cancel = useRef<HTMLButtonElement>(null);
   useEffect(() => {
@@ -16,16 +19,11 @@ export function ConfirmDialog({ title, message, confirmLabel, busy, onCancel, on
   return <div className={styles.overlay} onKeyDown={(event) => {
     event.stopPropagation();
     if (event.key === "Escape") { event.preventDefault(); if (!busy) onCancel(); }
-    if (event.key === "Tab") {
-      const buttons = [...(panel.current?.querySelectorAll<HTMLButtonElement>("button:not(:disabled)") ?? [])];
-      const current = buttons.indexOf(document.activeElement as HTMLButtonElement);
-      event.preventDefault();
-      buttons[(current + (event.shiftKey ? buttons.length - 1 : 1)) % buttons.length]?.focus();
-    }
+    trapTab(event, panel.current);
   }}>
-    <div ref={panel} className={styles.dialog} role="alertdialog" aria-modal="true" aria-labelledby="bulk-confirm-title" aria-describedby="bulk-confirm-message" aria-busy={busy}>
-      <strong id="bulk-confirm-title">{title}</strong>
-      <p id="bulk-confirm-message">{message}</p>
+    <div ref={panel} className={styles.dialog} role="alertdialog" aria-modal="true" aria-labelledby={`${id}-title`} aria-describedby={`${id}-message`} aria-busy={busy}>
+      <strong id={`${id}-title`}>{title}</strong>
+      <p id={`${id}-message`}>{message}</p>
       <div className={styles.buttons}>
         <button ref={cancel} type="button" disabled={busy} onClick={onCancel}>{t("common.cancel")}</button>
         <button type="button" className={styles.danger} disabled={busy} onClick={onConfirm}>{busy ? t("common.loading") : confirmLabel}</button>

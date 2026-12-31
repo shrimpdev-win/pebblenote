@@ -8,9 +8,11 @@ const cases = [
   { name: "default", width: 260, height: 240, fontSize: 13, bodyHeight: 179 },
   { name: "default with large text", width: 260, height: 240, fontSize: 20, bodyHeight: 87.57 },
   { name: "minimum", width: 200, height: 160, fontSize: 13, bodyHeight: 91 },
-  { name: "minimum with large text", width: 200, height: 160, fontSize: 20, bodyHeight: 35.57 },
+  // The smallest note drops the row's scrollbar and top line, so the text keeps two lines.
+  { name: "minimum with large text", width: 200, height: 160, fontSize: 20, bodyHeight: 44 },
   { name: "wide", width: 360, height: 300, fontSize: 13, bodyHeight: 239 },
-  { name: "narrow and tall", width: 200, height: 300, fontSize: 13, bodyHeight: 209 },
+  // Too narrow for every button: the row scrolls sideways instead of wrapping into the text.
+  { name: "narrow and tall", width: 200, height: 300, fontSize: 13, bodyHeight: 231 },
 ];
 
 for (const sample of cases) test(`${sample.name}: formatting targets preserve editing space and stay reachable`, async ({ page }) => {
@@ -73,6 +75,38 @@ for (const sample of cases) test(`${sample.name}: formatting targets preserve ed
   await page.keyboard.press("Control+b");
   await expect(buttons.first()).toHaveAttribute("aria-pressed", "true");
   await expect(editor).toHaveText(text);
+});
+
+// Small notes at the default and minimum window sizes, up to the largest text.
+const small = [
+  { width: 260, height: 240, fontSize: 13, shelfWhileEditing: true, low: false },
+  { width: 260, height: 240, fontSize: 20, shelfWhileEditing: false, low: true },
+  { width: 220, height: 200, fontSize: 20, shelfWhileEditing: false, low: true },
+  { width: 200, height: 160, fontSize: 13, shelfWhileEditing: false, low: true },
+  { width: 200, height: 160, fontSize: 20, shelfWhileEditing: false, low: true },
+];
+
+for (const size of small) test(`${size.width}x${size.height} at ${size.fontSize}px: two lines stay readable while editing a note with shelf items`, async ({ page }) => {
+  await page.setViewportSize(size);
+  const doc = JSON.stringify({ type: "doc", content: Array.from({ length: 30 }, (_, index) => ({ type: "paragraph", content: [{ type: "text", text: `line ${index + 1}` }] })) });
+  await openApp(page, "note-1", { fontSize: size.fontSize, note: { doc, contentText: "line" }, items: [{ label: "Editor" }, { label: "Site" }, { label: "Chrome" }] });
+  const shelf = page.locator("[data-note-items]");
+  const toolbar = page.getByRole("button", { name: "Text color / Highlight", exact: true });
+  await expect(shelf.getByRole("listitem")).toHaveCount(3);
+  // In a low note, pointing at it leaves the lines alone; only editing brings the toolbar.
+  await page.mouse.move(60, 60);
+  await expect(toolbar).toHaveCSS("pointer-events", size.low ? "none" : "auto");
+  await page.locator(".tiptap").focus();
+  await expect(toolbar).toHaveCSS("pointer-events", "auto");
+  await expect(shelf).toBeVisible({ visible: size.shelfWhileEditing });
+  const readable = await page.locator(".tiptap").evaluate((editor) => {
+    const body = editor.parentElement!.getBoundingClientRect();
+    return [...editor.querySelectorAll("p")].filter((line) => {
+      const box = line.getBoundingClientRect();
+      return box.top >= body.top - 0.5 && box.bottom <= body.bottom + 0.5 && line.contains(document.elementFromPoint(box.x + 4, box.y + box.height / 2));
+    }).length;
+  });
+  expect(readable).toBeGreaterThanOrEqual(2);
 });
 
 test("minimum window with large text keeps the first and last editing lines visible", async ({ page }, testInfo) => {

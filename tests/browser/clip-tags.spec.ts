@@ -1,7 +1,7 @@
 import { expect, test } from "@playwright/test";
 import { openApp } from "./mock";
 
-test("tag panel (Variant 2 / 1B) searches, toggles untagged switch, filters checkboxes, and creates/edits/deletes tags", async ({ page }) => {
+test("tag panel (Variant 2 / 1B) searches, toggles Untagged only, filters checkboxes, and creates/edits/deletes tags", async ({ page }) => {
   await page.setViewportSize({ width: 300, height: 480 });
   await openApp(page, "tagpanel", {
     tags: [
@@ -9,38 +9,67 @@ test("tag panel (Variant 2 / 1B) searches, toggles untagged switch, filters chec
       { id: 2, name: "Links", color: "#059669", clipCount: 1 },
     ],
   });
+  const deleteCalls = () => page.evaluate(() =>
+    (window as any).__mock.calls.filter((c: any) => c.cmd === "tag_delete").map((c: any) => c.args.id),
+  );
 
   // Search filters list and offers inline create when no match exists.
   const search = page.getByLabel("Search tags…");
   await search.fill("Urgent");
-  await page.getByRole("button", { name: "+ Add 'Urgent'", exact: true }).click();
+  await page.getByRole("button", { name: "Add 'Urgent'", exact: true }).click();
   await expect(page.getByRole("checkbox", { name: /Urgent/ })).toBeVisible();
 
-  // Multi-checkbox selection emits filter; untagged switch clears tag checkboxes.
+  // Multi-checkbox selection emits filter; "Untagged only" clears tag checkboxes.
   await page.getByRole("checkbox", { name: /Work/ }).click();
   await page.getByRole("checkbox", { name: /Links/ }).click();
   expect(await page.evaluate(() => (window as any).__mock.tagFilter)).toEqual({ tagIds: [1, 2], untaggedOnly: false });
 
-  const untaggedSwitch = page.getByRole("switch", { name: "Untagged only", exact: true });
-  await untaggedSwitch.click();
-  await expect(untaggedSwitch).toHaveAttribute("aria-checked", "true");
+  const untagged = page.getByRole("checkbox", { name: "Untagged only", exact: true });
+  await untagged.click();
+  await expect(untagged).toHaveAttribute("aria-checked", "true");
   expect(await page.evaluate(() => (window as any).__mock.tagFilter)).toEqual({ tagIds: [], untaggedOnly: true });
 
   // Show all resets filter cleanly.
   await page.getByRole("button", { name: "Show all", exact: true }).click();
-  await expect(untaggedSwitch).toHaveAttribute("aria-checked", "false");
+  await expect(untagged).toHaveAttribute("aria-checked", "false");
   expect(await page.evaluate(() => (window as any).__mock.tagFilter)).toEqual({ tagIds: [], untaggedOnly: false });
 
-  // Inline edit renames and deletes a tag.
+  // Inline edit renames a tag and returns focus to its edit button.
   await page.getByRole("button", { name: "Links Edit", exact: true }).click();
   const renameInput = page.getByLabel("Rename tag");
-  await renameInput.fill("References");
+  // The old name is selected, so typing replaces it.
+  await page.keyboard.type("References");
+  await expect(renameInput).toHaveValue("References");
   await page.getByRole("button", { name: "Save", exact: true }).click();
   await expect(page.getByRole("checkbox", { name: /References/ })).toBeVisible();
+  const editReferences = page.getByRole("button", { name: "References Edit", exact: true });
+  await expect(editReferences).toBeFocused();
 
-  await page.getByRole("button", { name: "References Edit", exact: true }).click();
-  await page.getByRole("button", { name: "Delete", exact: true }).click();
+  // Delete asks first: Cancel and Escape keep the tag, and Escape closes one layer at a time.
+  await editReferences.click();
+  const deleteBtn = page.getByRole("button", { name: "Delete", exact: true });
+  const dialog = page.getByRole("alertdialog", { name: "Delete the tag 'References'?", exact: true });
+  await deleteBtn.click();
+  await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
+  await expect(dialog).toHaveCount(0);
+  await expect(deleteBtn).toBeFocused();
+  await deleteBtn.click();
+  await page.keyboard.press("Escape");
+  await expect(dialog).toHaveCount(0);
+  await expect(renameInput).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(renameInput).toHaveCount(0);
+  await expect(editReferences).toBeFocused();
+  await expect(page.getByRole("checkbox", { name: /References/ })).toBeVisible();
+  expect(await deleteCalls()).toEqual([]);
+
+  // Confirming deletes once; focus moves to the row that took the deleted tag's place.
+  await editReferences.click();
+  await deleteBtn.click();
+  await dialog.getByRole("button", { name: "Delete tag", exact: true }).click();
   await expect(page.getByRole("checkbox", { name: /References/ })).toHaveCount(0);
+  await expect(page.getByRole("checkbox", { name: /Urgent/ })).toBeFocused();
+  expect(await deleteCalls()).toEqual([2]);
 });
 
 test("flyout assigns and creates tags from right-click menu and filters via tagpanel events", async ({ page }) => {
@@ -243,19 +272,19 @@ test("companion BulkPanel renders selection count, opens inline tag drawer, and 
   // Quick selection row and standard batch actions.
   await page.getByRole("button", { name: "Select all loaded", exact: true }).click();
   await page.getByRole("button", { name: "Clear selection", exact: true }).click();
-  await page.getByRole("button", { name: "Pin selected", exact: true }).click();
-  await page.getByRole("button", { name: "Unpin selected", exact: true }).click();
-  await page.getByRole("button", { name: "Download selected as ZIP", exact: true }).click();
-  await page.getByRole("button", { name: "Delete selected", exact: true }).click();
+  await page.getByRole("button", { name: "Pin", exact: true }).click();
+  await page.getByRole("button", { name: "Unpin", exact: true }).click();
+  await page.getByRole("button", { name: "Save as ZIP", exact: true }).click();
+  await page.getByRole("button", { name: "Delete", exact: true }).click();
 
   // Inline tag drawer opens, requests taller fit, toggles tag add/remove, and creates & assigns a new tag.
-  const tagDrawerBtn = page.getByRole("button", { name: /Tag selected/ });
+  const tagDrawerBtn = page.getByRole("button", { name: /Assign tags/ });
   await tagDrawerBtn.click();
   await expect(tagDrawerBtn).toHaveAttribute("aria-expanded", "true");
   await expect.poll(() => page.evaluate(() => (window as any).__mock.bulkPanelFits.at(-1).height)).toBeGreaterThan(initialFitHeight);
 
-  await page.getByRole("button", { name: "+Add" }).first().click();
-  await page.locator('button[title="Work -"]').click();
+  await page.getByRole("button", { name: "Work: Add", exact: true }).click();
+  await page.getByRole("button", { name: "Work: Remove", exact: true }).click();
   const quickTagInput = page.getByLabel("Add & assign new tag…");
   await quickTagInput.fill("Urgent");
   await quickTagInput.press("Enter");
@@ -292,10 +321,10 @@ test("companion BulkPanel renders selection count, opens inline tag drawer, and 
     });
   });
   await expect(page.getByRole("status")).toHaveText("0 selected");
-  await expect(page.getByRole("button", { name: "Pin selected", exact: true })).toBeDisabled();
-  await expect(page.getByRole("button", { name: "Unpin selected", exact: true })).toBeDisabled();
-  await expect(page.getByRole("button", { name: "Download selected as ZIP", exact: true })).toBeDisabled();
-  await expect(page.getByRole("button", { name: "Delete selected", exact: true })).toBeDisabled();
+  await expect(page.getByRole("button", { name: "Pin", exact: true })).toBeDisabled();
+  await expect(page.getByRole("button", { name: "Unpin", exact: true })).toBeDisabled();
+  await expect(page.getByRole("button", { name: "Save as ZIP", exact: true })).toBeDisabled();
+  await expect(page.getByRole("button", { name: "Delete", exact: true })).toBeDisabled();
   await expect(page.getByRole("button", { name: "Select all loaded", exact: true })).toBeEnabled();
 });
 
@@ -309,13 +338,13 @@ test("companion BulkPanel in Korean Paper Desk (and all themes) fits 276x368 wit
 
   await expect(page.getByRole("status")).toHaveText("50개 선택됨");
   const allLoadedBtn = page.getByRole("button", { name: "불러온 항목 모두 선택", exact: true });
-  const clearBtn = page.getByRole("button", { name: "선택 모두 해제", exact: true });
-  const tagBtn = page.getByRole("button", { name: /선택 태그 지정/ });
-  const pinBtn = page.getByRole("button", { name: "선택 고정", exact: true });
-  const unpinBtn = page.getByRole("button", { name: "선택 고정 해제", exact: true });
-  const zipBtn = page.getByRole("button", { name: "선택 ZIP 다운로드", exact: true });
-  const deleteBtn = page.getByRole("button", { name: "선택 삭제", exact: true });
-  const doneBtn = page.getByRole("button", { name: "선택 종료", exact: true }).last();
+  const clearBtn = page.getByRole("button", { name: "모두 해제", exact: true });
+  const tagBtn = page.getByRole("button", { name: /태그 지정/ });
+  const pinBtn = page.getByRole("button", { name: "고정", exact: true });
+  const unpinBtn = page.getByRole("button", { name: "고정 해제", exact: true });
+  const zipBtn = page.getByRole("button", { name: "ZIP으로 저장", exact: true });
+  const deleteBtn = page.getByRole("button", { name: "삭제", exact: true });
+  const doneBtn = page.getByRole("button", { name: "선택 끝내기", exact: true }).last();
 
   for (const btn of [allLoadedBtn, clearBtn, tagBtn, pinBtn, unpinBtn, zipBtn, deleteBtn, doneBtn]) {
     await expect(btn).toBeVisible();
@@ -326,7 +355,7 @@ test("companion BulkPanel in Korean Paper Desk (and all themes) fits 276x368 wit
     const actions = document.querySelector<HTMLElement>("[data-bulk-actions]")!;
     const quickButtons = [...document.querySelectorAll<HTMLButtonElement>('[data-bulk-panel] [class*="_quickRow_"] button')];
     const deleteEl = [...document.querySelectorAll<HTMLButtonElement>("[data-bulk-actions] button")]
-      .find((b) => b.textContent?.includes("선택 삭제"))!;
+      .find((b) => b.textContent?.includes("삭제"))!;
     const delRect = deleteEl.getBoundingClientRect();
     const actRect = actions.getBoundingClientRect();
     return {

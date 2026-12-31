@@ -35,8 +35,60 @@ test("Undo and Ctrl+Z bring a deleted clip back without touching the database", 
   await expect(page.locator("#clip-2")).toHaveCount(0);
   await page.keyboard.press("Control+z");
   await expect(page.locator("#clip-2")).toHaveCount(1);
+  // Ctrl+Z leaves the keys on the list.
+  await expect(page.getByRole("listbox")).toBeFocused();
   await page.clock.runFor(6000);
   expect(await deletes(page)).toEqual([]);
+});
+
+test("deleting the current card moves on to the one that takes its place; undo selects it again", async ({ page }) => {
+  await openApp(page, "flyout", { clips: [1, 2, 3, 4].map((id) => ({ id, preview: `Clip ${id}` })) });
+  const list = page.getByRole("listbox");
+  const current = (id: number) => expect(list).toHaveAttribute("aria-activedescendant", `clip-${id}`);
+  const undo = page.getByRole("button", { name: "Undo", exact: true });
+  await page.locator("#clip-2").click();
+  await page.keyboard.press("Delete");
+  await current(3);
+  await page.keyboard.press("Control+z");
+  await current(2);
+  // The last card has no successor: the one before it takes over.
+  await page.locator("#clip-4").click();
+  await page.locator("#clip-4").getByRole("button", { name: "Delete (Del)", exact: true }).click();
+  await current(3);
+  await undo.click();
+  await current(4);
+  // Deleting another card leaves the current one alone.
+  await page.locator("#clip-1").hover();
+  await page.locator("#clip-1").getByRole("button", { name: "Delete (Del)", exact: true }).click();
+  await expect(page.locator("#clip-1")).toHaveCount(0);
+  await current(4);
+  await undo.click();
+  // A batch delete continues after the removed cards.
+  await page.locator("#clip-2").click({ modifiers: ["Control"] });
+  await page.locator("#clip-3").click({ modifiers: ["Control"] });
+  await page.keyboard.press("Delete");
+  await current(4);
+  await undo.click();
+  await current(2);
+});
+
+test("the undo window waits while the pointer or the focus is on the toast", async ({ page }) => {
+  await open(page);
+  await page.keyboard.press("Delete");
+  const undo = page.getByRole("button", { name: "Undo", exact: true });
+  await undo.hover();
+  await page.clock.runFor(10_000);
+  expect(await deletes(page)).toEqual([]);
+  // Leaving starts the five seconds again.
+  await page.mouse.move(0, 0);
+  await page.clock.runFor(4900);
+  expect(await deletes(page)).toEqual([]);
+  await undo.focus();
+  await page.clock.runFor(10_000);
+  expect(await deletes(page)).toEqual([]);
+  await undo.blur();
+  await page.clock.runFor(5000);
+  await expect.poll(() => deletes(page)).toEqual([[1]]);
 });
 
 test("a second delete writes the first one immediately", async ({ page }) => {

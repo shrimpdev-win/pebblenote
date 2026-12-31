@@ -9,6 +9,7 @@ import type { Node as PMNode } from "@tiptap/pm/model";
 import type { EditorView } from "@tiptap/pm/view";
 import StarterKit from "@tiptap/starter-kit";
 import { t } from "../i18n";
+import { uiZoom } from "../lib/theme";
 
 /** PRD F4-5: Ctrl+Shift+X strikethrough (TipTap's default is Ctrl+Shift+S). */
 const StrikeShortcut = Extension.create({
@@ -125,6 +126,25 @@ export function toggleTask(view: EditorView, box: HTMLElement): boolean {
   return false;
 }
 
+/** Scrolls the text area to the end of the selection that moves; `whole` shows all of it instead,
+ *  or its start when it does not fit. ProseMirror's own version adds zoomed screen distances (App
+ *  text size) to scroll offsets and overshoots. */
+export function scrollToSelection(view: EditorView, whole = false): boolean {
+  const area = view.dom.parentElement!;
+  const box = area.getBoundingClientRect();
+  const { from, to, head, anchor } = view.state.selection;
+  // Where a line wraps, a selection that grows downwards ends on the line above the break.
+  const start = view.coordsAtPos(whole ? from : head, !whole && head > anchor ? -1 : 1);
+  const end = whole && from !== to ? view.coordsAtPos(to, -1) : start;
+  const bottom = end.bottom - start.top <= box.height ? end.bottom : start.bottom;
+  const margin = 5;
+  const above = start.top - box.top - margin;
+  const below = bottom - box.bottom + margin;
+  const move = above < 0 ? above : below > 0 ? Math.min(below, above) : 0;
+  area.scrollTop += move / uiZoom();
+  return true;
+}
+
 /** Plain-text clipboard content that is most likely Markdown (pasted as formatted content). */
 export function looksLikeMarkdown(text: string): boolean {
   return [
@@ -164,7 +184,10 @@ export function isOpenableUrl(href: string): boolean {
 
 export { markdownForExport } from "./exportMarkdown";
 
-export const TEXT_COLORS = ["#000000", "#d93025", "#e8710a", "#188038", "#1a73e8", "#9334e6", "#c2185b", "#5f6368", "#ffffff"];
+/** Note toolbar text colours; each reads at 4.5:1 or better on every light yellow paper. */
+export const TEXT_COLORS = ["#000000", "#bb1f1c", "#a34600", "#146c2e", "#1859b8", "#8a2ccf", "#c2185b", "#5f6368", "#ffffff"];
+/** The same hues, brighter, for dark paper. */
+export const TEXT_COLORS_ON_DARK = ["#000000", "#d93025", "#e8710a", "#188038", "#1a73e8", "#9334e6", "#c2185b", "#5f6368", "#ffffff"];
 /** Typefaces offered in the note toolbar (all ship with Windows 10/11). */
 export const FONT_FAMILIES: { label: string; css: string }[] = [
   { label: "맑은 고딕", css: '"Malgun Gothic"' },

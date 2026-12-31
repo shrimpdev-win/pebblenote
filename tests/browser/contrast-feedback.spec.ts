@@ -50,28 +50,36 @@ const backdrop = (element: Locator) => element.evaluate((node) => {
 });
 
 for (const theme of ["fluent", "neon", "aurora"]) {
-  test(`${theme}: invalid custom note colors stay readable in the settings popup and on the fixed white text popup`, async ({ page }, testInfo) => {
+  test(`${theme}: invalid custom note colors stay readable in the settings popup and on the toolbar's color popup`, async ({ page }, testInfo) => {
     await page.emulateMedia({ colorScheme: "dark" });
     // The paper colour is picked in the note's settings popup, which follows the app's theme.
     await page.setViewportSize({ width: 332, height: 600 });
     await openApp(page, "notepanel-1", { theme, mode: "dark" });
-    await page.getByRole("button", { name: "Pick another colour", exact: true }).click();
+    await page.getByRole("button", { name: "Pick another color", exact: true }).click();
     const picker = page.locator("[data-note-panel]").getByRole("group", { name: "Custom color", exact: true });
     await picker.getByRole("textbox", { name: "Custom color", exact: true }).fill("#nope");
     const error = picker.locator('[id$="-invalid"]');
     await expect(error).toBeVisible();
     await expect(picker.getByRole("textbox", { name: "Custom color", exact: true })).toHaveAttribute("aria-invalid", "true");
     const menu = await contrastOn(error, await backdrop(error));
-    // The text colour popup of the note toolbar is still a fixed white surface.
+    // The note toolbar's popups follow the app's theme, like the settings popup, not the paper.
     await page.setViewportSize({ width: 900, height: 640 });
     await openApp(page, "note-1", { theme, mode: "dark" });
     await page.getByRole("button", { name: "Text color / Highlight", exact: true }).click();
     const popup = page.locator("#note-toolbar-color");
-    await expect(popup).toHaveCSS("background-color", "rgb(255, 255, 255)");
+    const surface = await page.evaluate(() => {
+      const probe = document.createElement("div");
+      probe.style.background = "var(--panel-solid)";
+      document.body.append(probe);
+      const color = getComputedStyle(probe).backgroundColor;
+      probe.remove();
+      return color;
+    });
+    await expect(popup).toHaveCSS("background-color", surface);
     await popup.getByRole("textbox", { name: "Custom color", exact: true }).fill("#nope");
     const textError = popup.locator('[id$="-invalid"]');
     await expect(textError).toBeVisible();
-    const text = await contrastOn(textError, "#FFFFFF");
+    const text = await contrastOn(textError, await backdrop(textError));
     await writeFile(testInfo.outputPath("contrast.json"), JSON.stringify({ menu, text }, null, 2));
     expect.soft(menu.ratio).toBeGreaterThanOrEqual(4.5);
     expect.soft(text.ratio).toBeGreaterThanOrEqual(4.5);
@@ -190,7 +198,7 @@ test("automatic note controls and formatted content stay readable on middle gray
   await page.getByRole("button", { name: "Font size: 14", exact: true }).click();
   const option = page.locator("#note-toolbar-size").getByRole("option").first();
   await option.hover();
-  results.popup = await contrastOn(option, "#FFFFFF");
+  results.popup = await contrastOn(option, await backdrop(option));
   await writeFile(testInfo.outputPath("contrast.json"), JSON.stringify(results, null, 2));
   for (const [name, result] of Object.entries(results)) expect.soft(result.ratio, name).toBeGreaterThanOrEqual(4.5);
 });

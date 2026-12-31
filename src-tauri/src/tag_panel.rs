@@ -523,9 +523,7 @@ pub async fn tag_panel_toggle(
     let flyout = app
         .get_webview_window(crate::flyout::LABEL)
         .ok_or_else(|| AppError::Other("clipboard flyout is unavailable".into()))?;
-    let font: u32 =
-        settings::get_or(&*state.pool.get()?, settings::FONT_SIZE, settings::DEFAULT_FONT_SIZE)?;
-    let zoom = f64::from(font) / f64::from(settings::DEFAULT_FONT_SIZE);
+    let zoom = settings::text_zoom(&*state.pool.get()?)?;
     let size = (TAG_INITIAL.0 * zoom, TAG_INITIAL.1 * zoom);
     let window = build_companion_window(&app, LABEL, "title.tagPanel", size, true, true)?;
     let token = NEXT.fetch_add(1, Ordering::Relaxed);
@@ -639,9 +637,7 @@ pub async fn bulk_panel_sync(
     let flyout = app
         .get_webview_window(crate::flyout::LABEL)
         .ok_or_else(|| AppError::Other("clipboard flyout is unavailable".into()))?;
-    let font: u32 =
-        settings::get_or(&*state.pool.get()?, settings::FONT_SIZE, settings::DEFAULT_FONT_SIZE)?;
-    let zoom = f64::from(font) / f64::from(settings::DEFAULT_FONT_SIZE);
+    let zoom = settings::text_zoom(&*state.pool.get()?)?;
     let size = (BULK_INITIAL.0 * zoom, BULK_INITIAL.1 * zoom);
     let window = build_companion_window(
         &app,

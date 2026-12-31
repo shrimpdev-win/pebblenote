@@ -25,6 +25,13 @@ export function errorText(error: unknown): string {
   return raw || t("error.unknown");
 }
 
+/** The cause alone, for messages that already say what failed: no second generic sentence. */
+export function errorReason(error: unknown): string {
+  const text = errorText(error);
+  const generic = t("error.unknown");
+  return text.startsWith(generic) ? text.slice(generic.length).trim() : text;
+}
+
 /** Plain ASCII text while the interface is not English: a backend message nobody translated. */
 function untranslated(message: string): boolean {
   return currentLang() !== "en" && /[A-Za-z]/.test(message) && !/[^\x00-\x7F]/.test(message);

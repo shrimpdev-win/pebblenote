@@ -12,7 +12,7 @@ const calls = (page: Page, cmd: string) => page.evaluate((cmd) => (window as any
 test("ZIP downloads the exact mixed selection in display order and retains it", async ({ page }) => {
   await openApp(page, "flyout", { clips });
   await page.getByRole("button", { name: "Select multiple", exact: true }).click();
-  const download = page.getByRole("button", { name: "Download selected as ZIP", exact: true });
+  const download = page.getByRole("button", { name: "Save as ZIP", exact: true });
   await expect(download).toBeDisabled();
   await page.locator("#clip-33").click();
   await page.locator("#clip-11").click();
@@ -31,7 +31,7 @@ for (const outcome of ["cancel", "fail"]) {
     await page.locator("#clip-11").click({ modifiers: ["Control"] });
     await page.locator("#clip-33").click({ modifiers: ["Shift"] });
     await page.evaluate((outcome) => { (window as any).__mock.saveZip = outcome; }, outcome);
-    const download = page.getByRole("button", { name: "Download selected as ZIP", exact: true });
+    const download = page.getByRole("button", { name: "Save as ZIP", exact: true });
     await download.click();
     await expect(download).toBeEnabled();
     await expect(page.getByRole("option", { selected: true })).toHaveCount(3);
@@ -51,9 +51,9 @@ test("ZIP in progress disables batch actions and blocks duplicate keyboard saves
   await page.keyboard.press("Control+a");
   await page.evaluate(() => { (window as any).__mock.saveZip = "hold"; });
   await page.keyboard.press("Control+s");
-  const download = page.getByRole("button", { name: "Download selected as ZIP", exact: true });
+  const download = page.getByRole("button", { name: "Save as ZIP", exact: true });
   await expect(download).toBeDisabled();
-  await expect(page.getByRole("button", { name: "Delete selected", exact: true })).toBeDisabled();
+  await expect(page.getByRole("button", { name: "Delete", exact: true })).toBeDisabled();
   await page.keyboard.press("Control+s");
   expect(await calls(page, "clips_save_zip")).toHaveLength(1);
   await page.evaluate(() => { const mock = (window as any).__mock; mock.saveZip = "ok"; mock.pendingZip.splice(0).forEach((resolve: () => void) => resolve()); });

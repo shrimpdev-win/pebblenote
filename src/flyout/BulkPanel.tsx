@@ -3,9 +3,9 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react
 import { useT } from "../i18n";
 import { api, type BulkPanelState, type Tag } from "../lib/api";
 import { errorText } from "../lib/errors";
+import { Icon } from "../lib/Icon";
 import { isComposingKey } from "../lib/keyboard";
 import { uiZoom } from "../lib/theme";
-import { WindowControlIcon } from "../lib/WindowControlIcon";
 import { TAG_COLORS } from "./TagPanel";
 import styles from "./BulkPanel.module.css";
 
@@ -48,6 +48,7 @@ export default function BulkPanel({ themeVersion }: { themeVersion: number }) {
   const [error, setError] = useState<string | null>(null);
   const panelRef = useRef<HTMLDivElement>(null);
   const actionsInnerRef = useRef<HTMLDivElement>(null);
+  const tagButtonRef = useRef<HTMLButtonElement>(null);
   const lastFitRef = useRef("");
   const tagsReqRef = useRef(0);
   const stateReqRef = useRef(0);
@@ -168,8 +169,11 @@ export default function BulkPanel({ themeVersion }: { themeVersion: number }) {
       if (isComposingKey(e)) return;
       if (e.key === "Escape") {
         e.preventDefault();
-        if (tagDrawerOpen) setTagDrawerOpen(false);
-        else act("done");
+        if (tagDrawerOpen) {
+          setTagDrawerOpen(false);
+          // Focus inside the drawer would otherwise fall to the page.
+          tagButtonRef.current?.focus();
+        } else act("done");
       }
     };
     window.addEventListener("keydown", onKey);
@@ -198,7 +202,7 @@ export default function BulkPanel({ themeVersion }: { themeVersion: number }) {
           disabled={bulk.busy}
           onClick={() => act("done")}
         >
-          <WindowControlIcon kind="close" />
+          <Icon name="close" />
         </button>
       </div>
 
@@ -223,6 +227,7 @@ export default function BulkPanel({ themeVersion }: { themeVersion: number }) {
       <div className={styles.actions} data-bulk-actions="">
         <div ref={actionsInnerRef} className={styles.actionsInner}>
           <button
+            ref={tagButtonRef}
             type="button"
             className={`${styles.actionBtn} ${tagDrawerOpen ? styles.actionBtnOn : ""}`}
             disabled={disabledActions}
@@ -232,12 +237,9 @@ export default function BulkPanel({ themeVersion }: { themeVersion: number }) {
               setTagDrawerOpen((open) => !open);
             }}
           >
-            <svg aria-hidden="true" focusable="false" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-              <path d="M12 2H2v10l9.29 9.29a1 1 0 0 0 1.41 0l6.59-6.59a1 1 0 0 0 0-1.41Z" />
-              <circle cx="7" cy="7" r="1.5" fill="currentColor" stroke="none" />
-            </svg>
+            <Icon name="tag" />
             <span>{t("selection.tag")}</span>
-            <span className={styles.chevron} aria-hidden="true">{tagDrawerOpen ? "▴" : "▾"}</span>
+            <span className={styles.chevron}><Icon name="chevronDown" size={14} /></span>
           </button>
 
           {tagDrawerOpen && (
@@ -248,25 +250,29 @@ export default function BulkPanel({ themeVersion }: { themeVersion: number }) {
                 ) : (
                   tags.map((tag) => (
                     <div key={tag.id} className={styles.tagItem}>
-                      <span className={styles.tagDot} style={{ background: tag.color || TAG_COLORS[0] }} aria-hidden="true" />
-                      <span className={styles.tagName}>{tag.name}</span>
+                      <span className={styles.tagMark} aria-hidden="true">
+                        <span style={{ background: tag.color || TAG_COLORS[0] }} />
+                      </span>
+                      <span className={styles.tagName} title={tag.name}>{tag.name}</span>
                       <button
                         type="button"
                         className={styles.tagOp}
                         disabled={disabledActions}
-                        title={`${tag.name} +`}
+                        title={`${tag.name}: ${t("common.add")}`}
+                        aria-label={`${tag.name}: ${t("common.add")}`}
                         onClick={() => act("tagToggle", { tagId: tag.id, assigned: true })}
                       >
-                        +{t("common.add")}
+                        <Icon name="plus" size={14} />
                       </button>
                       <button
                         type="button"
-                        className={styles.tagOpRemove}
+                        className={styles.tagOp}
                         disabled={disabledActions}
-                        title={`${tag.name} -`}
+                        title={`${tag.name}: ${t("common.remove")}`}
+                        aria-label={`${tag.name}: ${t("common.remove")}`}
                         onClick={() => act("tagToggle", { tagId: tag.id, assigned: false })}
                       >
-                        ✕
+                        <Icon name="minus" size={14} />
                       </button>
                     </div>
                   ))
@@ -289,27 +295,34 @@ export default function BulkPanel({ themeVersion }: { themeVersion: number }) {
                     }
                   }}
                 />
-                <button type="button" disabled={disabledActions || !newTagName.trim()} onClick={createAndAssign}>
-                  +
+                <button
+                  type="button"
+                  disabled={disabledActions || !newTagName.trim()}
+                  title={t("common.add")}
+                  aria-label={t("common.add")}
+                  onClick={createAndAssign}
+                >
+                  <Icon name="plus" size={14} />
                 </button>
               </div>
             </div>
           )}
 
           <button type="button" className={styles.actionBtn} disabled={disabledActions} onClick={() => act("pin")}>
-            <span aria-hidden="true">📌</span>
+            <Icon name="pin" />
             <span>{t("selection.pin")}</span>
           </button>
           <button type="button" className={styles.actionBtn} disabled={disabledActions} onClick={() => act("unpin")}>
-            <span aria-hidden="true">📍</span>
+            <Icon name="unpin" />
             <span>{t("selection.unpin")}</span>
           </button>
           <button type="button" className={styles.actionBtn} disabled={disabledActions} onClick={() => act("zip")}>
-            <span aria-hidden="true">📦</span>
+            <Icon name="archive" />
             <span>{t("selection.downloadZip")}</span>
           </button>
+          <hr className={styles.rule} />
           <button type="button" className={`${styles.actionBtn} ${styles.actionDanger}`} disabled={disabledActions} onClick={() => act("delete")}>
-            <span aria-hidden="true">🗑</span>
+            <Icon name="trash" />
             <span>{t("selection.delete")}</span>
           </button>
         </div>

@@ -367,7 +367,7 @@ test("flyout right-click and Shift+F10 exclude valid clip apps without deleting 
   // Clicking registers immediately via set_app_exclusion and shows retention toast.
   await excludeItem.click();
   const toast = page.getByRole("status");
-  await expect(toast).toContainText("Messenger.exe");
+  await expect(toast).toContainText("Messenger에서 새로 복사한 내용은");
   await expect(toast).toContainText("이제 기록하지 않습니다");
   await expect(toast).toContainText("이전 기록은 그대로 남습니다");
   await page.screenshot({ path: testInfo.outputPath("flyout-toast-ko.png") });
@@ -389,7 +389,7 @@ test("flyout right-click and Shift+F10 exclude valid clip apps without deleting 
   // Repeating on an already-excluded app clearly reports already excluded without duplicating.
   await page.locator("#clip-1").click({ button: "right" });
   await page.getByRole("menuitem", { name: "이 앱 기록하지 않기", exact: true }).click();
-  await expect(toast).toContainText("이미 기록하지 않을 앱입니다 (Messenger.exe)");
+  await expect(toast).toContainText("이미 기록하지 않을 앱입니다 (Messenger)");
   await expect(toast).toContainText("이전 기록은 그대로 남습니다");
   expect(await page.evaluate(() => (window as any).__mock.settings.excludedApps)).toEqual(["Messenger.exe"]);
 
@@ -407,7 +407,7 @@ test("flyout right-click and Shift+F10 exclude valid clip apps without deleting 
   await page.locator("#clip-2").click();
   await page.keyboard.press("Shift+F10");
   await page.getByRole("menuitem", { name: "이 앱 기록하지 않기", exact: true }).click();
-  await expect(toast).toContainText("Editor.exe");
+  await expect(toast).toContainText("Editor에서");
   await expect(toast).toContainText("이제 기록하지 않습니다");
   expect(await page.evaluate(() => (window as any).__mock.settings.excludedApps)).toEqual(["Messenger.exe", "Editor.exe"]);
 
@@ -435,7 +435,7 @@ test("flyout right-click and Shift+F10 exclude valid clip apps without deleting 
   });
   await page.locator("#clip-1").click({ button: "right" });
   await page.getByRole("menuitem", { name: "이 앱 기록하지 않기", exact: true }).click();
-  await expect(toast).toContainText("Messenger.exe에서 새로 복사한 내용은 이제 기록하지 않습니다");
+  await expect(toast).toContainText("Messenger에서 새로 복사한 내용은 이제 기록하지 않습니다");
 });
 
 test("all five languages render localized exclusion controls and flyout menu labels", async ({ page }) => {
@@ -640,7 +640,7 @@ test("dark mode, narrow window, and very long names stay clipped with ellipsis, 
   await flyout.keyboard.press("Shift+F10");
   await flyout.getByRole("menuitem", { name: "이 앱 기록하지 않기", exact: true }).click();
   const toast = flyout.getByRole("status");
-  await expect(toast).toContainText(longExe);
+  await expect(toast).toContainText(longExe.replace(/\.exe$/, ""));
 
   const toastBox = await toast.evaluate((el) => {
     const rect = el.getBoundingClientRect();
@@ -709,6 +709,6 @@ test("settings and flyout support valid special-character exe names, Unicode ded
   });
   await flyout.locator("#clip-1").click({ button: "right" });
   await flyout.getByRole("menuitem", { name: "이 앱 기록하지 않기", exact: true }).click();
-  await expect(flyout.getByRole("status")).toContainText("R&D's Tool - v2 (x64).exe");
+  await expect(flyout.getByRole("status")).toContainText("R&D's Tool - v2 (x64)에서");
   await flyout.close();
 });

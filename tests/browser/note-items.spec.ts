@@ -103,9 +103,10 @@ test("a missing target is marked, cannot be opened from the menu, and reports wh
   await openApp(page, "note-1", { items: [{ label: "Gone", path: "D:\\Old\\Gone.exe", missing: true }] });
   const gone = shelf(page).getByRole("listitem", { name: "Not found: Gone", exact: true });
   await expect(gone).toHaveAttribute("title", "Not found: D:\\Old\\Gone.exe");
-  // No shell icon for a missing target: a plain glyph stands in.
+  // No shell icon for a missing target: a plain file glyph stands in, with a warning mark.
   await expect(gone.locator("img")).toHaveCount(0);
-  await expect(gone).toContainText("📄");
+  await expect(gone.locator('[data-icon="file"]')).toHaveCount(1);
+  await expect(gone.locator('[data-icon="warning"]')).toBeVisible();
   await gone.click();
   await expect(page.getByRole("alert")).toContainText("can't be found");
   await gone.click({ button: "right" });

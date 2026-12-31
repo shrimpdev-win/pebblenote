@@ -1,6 +1,8 @@
 import { useEffect, useId, useRef, useState } from "react";
 import { useT } from "../i18n";
 import { settingsApi, type ShortcutAction } from "../lib/api";
+import { Icon } from "../lib/Icon";
+import { shortcutConflict } from "../lib/shortcutConflicts";
 import { acceleratorLabels } from "../lib/shortcutLabels";
 import styles from "./Settings.module.css";
 import { isComposingKey } from "../lib/keyboard";
@@ -92,6 +94,8 @@ export function ShortcutRecorder({ action, label, value, onChange, activeRecorde
   const t = useT();
   const labelId = useId();
   const valueId = useId();
+  const conflictId = useId();
+  const conflict = shortcutConflict(value);
   const disabled = activeRecorder !== null && activeRecorder !== valueId;
   const [recording, setRecording] = useState(false);
   const [pending, setPending] = useState(false);
@@ -104,6 +108,7 @@ export function ShortcutRecorder({ action, label, value, onChange, activeRecorde
   onActiveRef.current = onActiveChange;
   const onBackgroundErrorRef = useRef(onBackgroundError);
   onBackgroundErrorRef.current = onBackgroundError;
+  const recorder = useRef<HTMLButtonElement>(null);
 
   useEffect(() => {
     mounted.current = true;
@@ -190,12 +195,22 @@ export function ShortcutRecorder({ action, label, value, onChange, activeRecorde
 
   return (
     <div className={styles.row} aria-busy={pending}>
-      <div className={styles.rowLabel} id={labelId}>{label}</div>
+      <div className={styles.rowLabel}>
+        <span id={labelId}>{label}</span>
+        {conflict && (
+          <span className={styles.conflict} id={conflictId} role="note">
+            <Icon name="warning" size={14} />
+            <span>{t(conflict)}</span>
+          </span>
+        )}
+      </div>
       <div className={styles.rowControl}>
         <button
+          ref={recorder}
           type="button"
           id={valueId}
           aria-labelledby={`${labelId} ${valueId}`}
+          aria-describedby={conflict ? conflictId : undefined}
           aria-pressed={recording}
           disabled={disabled || pending}
           className={`${styles.recorder} ${recording ? styles.recording : ""}`}
@@ -219,6 +234,8 @@ export function ShortcutRecorder({ action, label, value, onChange, activeRecorde
           className={styles.link}
           onClick={async () => {
             if (pendingRef.current || recording || disabled || !hasValue) return;
+            // Clear stays disabled once nothing is set: focus moves to the recorder.
+            recorder.current?.focus();
             requestPending(true);
             onActiveRef.current?.(valueId, true);
             setError(null);

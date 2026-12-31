@@ -1,7 +1,10 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { useT } from "../i18n";
 import { settingsApi, type AppRule, type ExclusionCandidate, type ExclusionCandidates, type Tag } from "../lib/api";
+import { ConfirmDialog } from "../lib/ConfirmDialog";
 import { errorText } from "../lib/errors";
+import { appName } from "../lib/format";
+import { Icon } from "../lib/Icon";
 import {
   matchExclusionCandidates,
   normalizeExclusionCandidates,
@@ -48,6 +51,12 @@ export function ExcludedAppsBlock({
   const t = useT();
   const pickerId = useId();
   const pickerTitleId = useId();
+  // Where focus goes once a removed rule or tag chip is gone: the next one, else the add button.
+  const listId = useId();
+  const addAppId = `${listId}-add-app`;
+  const addTagId = (exe: string) => `${listId}-add-tag-${exe}`;
+  const removeRuleId = (exe: string) => `${listId}-rule-${exe}`;
+  const removeTagId = (exe: string, tagId: number) => `${listId}-tag-${exe}-${tagId}`;
 
   const [newApp, setNewApp] = useState("");
   const [pickerTab, setPickerTab] = useState<PickerTab | null>(null);
@@ -58,6 +67,8 @@ export function ExcludedAppsBlock({
   const [tagPopoverExe, setTagPopoverExe] = useState<string | null>(null);
   const [newTagName, setNewTagName] = useState("");
   const [tagBusy, setTagBusy] = useState(false);
+  /** A tag (id, or the name of a new one) picked for an excluded app, waiting for confirmation. */
+  const [resume, setResume] = useState<{ exe: string; tag: number | string } | null>(null);
 
   const mountedRef = useRef(true);
   const candidatesGeneration = useRef(0);
@@ -67,16 +78,16 @@ export function ExcludedAppsBlock({
 
   const runningBtnRef = useRef<HTMLButtonElement>(null);
   const recentBtnRef = useRef<HTMLButtonElement>(null);
-  const browseBtnRef = useRef<HTMLButtonElement>(null);
   const pickerPanelRef = useRef<HTMLElement>(null);
   const pickerSearchRef = useRef<HTMLInputElement>(null);
   const pickerCloseRef = useRef<HTMLButtonElement>(null);
   const pickerTriggerRef = useRef<PickerTab | null>(null);
-  const restoreFocusRef = useRef<PickerTab | "browse" | null>(null);
+  const restoreFocusRef = useRef<PickerTab | null>(null);
   const pickerOwnsFocus = useRef(false);
   const prevPickerOpen = useRef(false);
   const tagPopoverRef = useRef<HTMLDivElement>(null);
   const tagTriggerRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
+  const newTagInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -90,6 +101,7 @@ export function ExcludedAppsBlock({
     if (tagPopoverExe && !rules.some((rule) => rule.exe === tagPopoverExe)) {
       setTagPopoverExe(null);
       setNewTagName("");
+      setResume(null);
     }
   }, [rules, tagPopoverExe]);
 
@@ -104,16 +116,8 @@ export function ExcludedAppsBlock({
   }, [tagPopoverExe]);
 
   useEffect(() => {
-    if (!tagPopoverExe) return;
-    const onPointerDown = (event: PointerEvent) => {
-      const target = event.target;
-      if (!(target instanceof Node)) return;
-      if (tagPopoverRef.current?.contains(target)) return;
-      const trigger = tagTriggerRefs.current.get(tagPopoverExe);
-      if (trigger?.contains(target)) return;
-      setTagPopoverExe(null);
-      setNewTagName("");
-    };
+    // While the confirmation is up, Escape belongs to it.
+    if (!tagPopoverExe || resume) return;
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key !== "Escape" || event.isComposing || event.ctrlKey || event.altKey || event.metaKey) {
         return;
@@ -127,13 +131,9 @@ export function ExcludedAppsBlock({
       event.stopPropagation();
       closeTagPopover(true);
     };
-    document.addEventListener("pointerdown", onPointerDown);
     window.addEventListener("keydown", onKeyDown, true);
-    return () => {
-      document.removeEventListener("pointerdown", onPointerDown);
-      window.removeEventListener("keydown", onKeyDown, true);
-    };
-  }, [tagPopoverExe, closeTagPopover]);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, [tagPopoverExe, resume, closeTagPopover]);
 
   const pickerOpen = pickerTab !== null;
 
@@ -185,33 +185,20 @@ export function ExcludedAppsBlock({
     }
 
     if (!pickerOpen && restoreFocusRef.current) {
-      const target = restoreFocusRef.current;
+      const button = restoreFocusRef.current === "running" ? runningBtnRef.current : recentBtnRef.current;
       restoreFocusRef.current = null;
-      if (target === "browse" && document.activeElement !== document.body) return;
-      const button =
-        target === "running"
-          ? runningBtnRef.current
-          : target === "recent"
-            ? recentBtnRef.current
-            : browseBtnRef.current;
       if (button?.isConnected) button.focus();
       return;
     }
 
     if (pickerOpen && pickerOwnsFocus.current && document.activeElement === document.body) {
       (pickerSearchRef.current ?? pickerCloseRef.current)?.focus();
-      return;
-    }
-
-    if (restoreFocusRef.current === "browse" && document.activeElement === document.body) {
-      restoreFocusRef.current = null;
-      if (browseBtnRef.current?.isConnected) browseBtnRef.current.focus();
     }
   }, [pickerOpen, settingsBusy]);
 
   // Allow Escape to close the open picker from anywhere inside it (or its trigger buttons).
   useEffect(() => {
-    if (!pickerOpen) return;
+    if (!pickerOpen || resume) return;
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key !== "Escape" || event.isComposing || event.ctrlKey || event.altKey || event.metaKey) {
         return;
@@ -227,7 +214,7 @@ export function ExcludedAppsBlock({
     };
     window.addEventListener("keydown", onKeyDown, true);
     return () => window.removeEventListener("keydown", onKeyDown, true);
-  }, [pickerOpen, closePicker]);
+  }, [pickerOpen, resume, closePicker]);
 
   const loadCandidates = useCallback(async () => {
     const generation = ++candidatesGeneration.current;
@@ -271,49 +258,50 @@ export function ExcludedAppsBlock({
     }
   };
 
-  const handleBrowse = async () => {
-    if (settingsBusy) return;
-    restoreFocusRef.current = "browse";
-    await onBrowse();
-  };
-
-  const handleToggleTag = async (rule: AppRule, tagId: number) => {
-    if (settingsBusy || tagActionRef.current) return;
+  /** One tag save at a time; creating a tag and saving its rule count as one. */
+  const tagAction = async (work: () => Promise<boolean>) => {
+    if (settingsBusy || tagActionRef.current) return false;
     tagActionRef.current = true;
     setTagBusy(true);
     try {
-      const exists = rule.autoTagIds.includes(tagId);
-      const nextIds = exists
-        ? rule.autoTagIds.filter((id) => id !== tagId)
-        : [...rule.autoTagIds, tagId];
-      // Assigning a tag while excluded automatically switches to recording + auto-tagging in one step.
-      const nextExclude = !exists && rule.exclude ? false : rule.exclude;
-      await onUpsertRule(rule.exe, nextExclude, nextIds);
+      return await work();
     } finally {
       tagActionRef.current = false;
       if (mountedRef.current) setTagBusy(false);
     }
   };
 
-  const handleCreateAndAssignTag = async (rule: AppRule) => {
-    const trimmed = newTagName.trim();
-    if (!trimmed || settingsBusy || tagActionRef.current) return;
-    tagActionRef.current = true;
-    setTagBusy(true);
-    try {
-      const existingTag = tags.find((tag) => tag.name.toLowerCase() === trimmed.toLowerCase());
-      const targetTag = existingTag ?? (await onCreateTag(trimmed));
-      if (!targetTag) return;
-      const nextIds = rule.autoTagIds.includes(targetTag.id)
-        ? rule.autoTagIds
-        : [...rule.autoTagIds, targetTag.id];
-      const nextExclude = rule.exclude ? false : rule.exclude;
-      const saved = await onUpsertRule(rule.exe, nextExclude, nextIds);
-      if (saved && mountedRef.current) setNewTagName("");
-    } finally {
-      tagActionRef.current = false;
-      if (mountedRef.current) setTagBusy(false);
-    }
+  /** Adds a tag by id, or by name (creating it if new). An app with tags is recorded. */
+  const assignTag = (rule: AppRule, tag: number | string) => tagAction(async () => {
+    const id = typeof tag === "number"
+      ? tag
+      : (tags.find((item) => item.name.toLowerCase() === tag.toLowerCase()) ?? (await onCreateTag(tag)))?.id;
+    if (id === undefined) return false;
+    const saved = await onUpsertRule(rule.exe, false, rule.autoTagIds.includes(id) ? rule.autoTagIds : [...rule.autoTagIds, id]);
+    if (saved && typeof tag === "string" && mountedRef.current) setNewTagName("");
+    return saved;
+  });
+
+  /** An excluded app (often a password manager) is recorded again only after the user confirms. */
+  const chooseTag = (rule: AppRule, tag: number | string) => {
+    if (rule.exclude) setResume({ exe: rule.exe, tag });
+    else void assignTag(rule, tag);
+  };
+
+  const toggleTag = (rule: AppRule, tagId: number) => {
+    if (!rule.autoTagIds.includes(tagId)) chooseTag(rule, tagId);
+    else void tagAction(() => onUpsertRule(rule.exe, rule.exclude, rule.autoTagIds.filter((id) => id !== tagId)));
+  };
+
+  const submitNewTag = (rule: AppRule) => {
+    const name = newTagName.trim();
+    if (name) chooseTag(rule, name);
+  };
+
+  const confirmResume = async () => {
+    if (!resume) return;
+    const rule = findAppRule(rules, resume.exe);
+    if (rule && (await assignTag(rule, resume.tag)) && mountedRef.current) setResume(null);
   };
 
   const tagMap = useMemo(() => new Map(tags.map((tag) => [tag.id, tag])), [tags]);
@@ -333,18 +321,19 @@ export function ExcludedAppsBlock({
     <>
       {rules.length > 0 && (
         <ul className={styles.appRules}>
-          {rules.map((rule) => {
+          {rules.map((rule, ruleIndex) => {
+            const nextRule = rules[ruleIndex + 1];
             const assignedTags = rule.autoTagIds
               .map((id) => tagMap.get(id))
               .filter((tag): tag is Tag => Boolean(tag));
             const popoverOpen = tagPopoverExe === rule.exe;
             return (
-              <li
-                key={rule.exe}
-                className={`${styles.appRuleItem} ${rule.exclude ? styles.appRuleExcluded : ""}`}
-              >
+              <li key={rule.exe} className={styles.appRuleItem}>
                 <div className={styles.appRuleHead}>
-                  <span className={styles.appLabel}>{rule.exe}</span>
+                  <span className={styles.appLabel} title={rule.exe}>
+                    <span className={styles.appName}>{appName(rule.exe)}</span>
+                    <span className={styles.appExe}>{rule.exe}</span>
+                  </span>
                   <div className={styles.appRuleActions}>
                     <span className={styles.appRuleSwitchWrap}>
                       <span className={styles.appRuleSwitchLabel} aria-hidden="true">
@@ -356,7 +345,7 @@ export function ExcludedAppsBlock({
                         aria-label={`${rule.exe}: ${t("settings.appRulesExclude")}`}
                         aria-checked={rule.exclude}
                         disabled={settingsBusy}
-                        className={`${styles.toggle} ${styles.toggleCompact} ${rule.exclude ? styles.toggleOn : ""}`}
+                        className={`${styles.toggle} ${rule.exclude ? styles.toggleOn : ""}`}
                         onClick={() => void onUpsertRule(rule.exe, !rule.exclude, rule.autoTagIds)}
                       >
                         <span />
@@ -364,18 +353,20 @@ export function ExcludedAppsBlock({
                     </span>
                     <button
                       type="button"
+                      id={removeRuleId(rule.exe)}
+                      data-focus-after={nextRule ? removeRuleId(nextRule.exe) : addAppId}
                       className={styles.appRuleRemove}
                       aria-label={`${rule.exe}: ${t("common.remove")}`}
                       title={t("common.remove")}
                       onClick={() => void onRemove(rule)}
                     >
-                      ✕
+                      <Icon name="close" size={14} />
                     </button>
                   </div>
                 </div>
 
                 <div className={styles.appRuleTags}>
-                  {assignedTags.map((tag) => (
+                  {assignedTags.map((tag, tagIndex) => (
                     <span
                       key={tag.id}
                       className={`${styles.appTagChip} ${rule.exclude ? styles.appTagChipMuted : ""}`}
@@ -384,13 +375,15 @@ export function ExcludedAppsBlock({
                       <span className={styles.appTagName}>{tag.name}</span>
                       <button
                         type="button"
+                        id={removeTagId(rule.exe, tag.id)}
+                        data-focus-after={assignedTags[tagIndex + 1] ? removeTagId(rule.exe, assignedTags[tagIndex + 1].id) : addTagId(rule.exe)}
                         className={styles.appTagChipRemove}
                         aria-label={t("settings.appRulesTagRemove", { app: rule.exe, tag: tag.name })}
                         title={t("common.remove")}
                         disabled={settingsBusy || tagBusy}
-                        onClick={() => void handleToggleTag(rule, tag.id)}
+                        onClick={() => toggleTag(rule, tag.id)}
                       >
-                        ×
+                        <Icon name="close" size={12} />
                       </button>
                     </span>
                   ))}
@@ -405,6 +398,7 @@ export function ExcludedAppsBlock({
                       else tagTriggerRefs.current.delete(rule.exe);
                     }}
                     type="button"
+                    id={addTagId(rule.exe)}
                     className={`${styles.appTagAddBtn} ${popoverOpen ? styles.appTagAddBtnOn : ""}`}
                     aria-expanded={popoverOpen}
                     aria-label={`${rule.exe}: ${t("settings.appRulesAddTag")}`}
@@ -413,6 +407,7 @@ export function ExcludedAppsBlock({
                       setNewTagName("");
                     }}
                   >
+                    <Icon name="plus" size={12} />
                     {t("settings.appRulesAddTag")}
                   </button>
                 </div>
@@ -433,7 +428,7 @@ export function ExcludedAppsBlock({
                         title={t("common.dismiss")}
                         onClick={() => closeTagPopover(true)}
                       >
-                        ✕
+                        <Icon name="close" size={14} />
                       </button>
                     </div>
                     <div className={styles.appTagPopoverList}>
@@ -450,13 +445,13 @@ export function ExcludedAppsBlock({
                               aria-checked={checked}
                               disabled={settingsBusy || tagBusy}
                               className={`${styles.appTagOption} ${checked ? styles.appTagOptionOn : ""}`}
-                              onClick={() => void handleToggleTag(rule, tag.id)}
+                              onClick={() => toggleTag(rule, tag.id)}
                             >
                               <span
                                 className={`${styles.appTagCheck} ${checked ? styles.appTagCheckOn : ""}`}
                                 aria-hidden="true"
                               >
-                                {checked ? "✓" : ""}
+                                {checked && <Icon name="check" size={12} />}
                               </span>
                               <span
                                 className={styles.appTagDot}
@@ -471,6 +466,7 @@ export function ExcludedAppsBlock({
                     </div>
                     <div className={styles.appTagQuickAdd}>
                       <input
+                        ref={newTagInputRef}
                         type="text"
                         maxLength={40}
                         value={newTagName}
@@ -482,14 +478,18 @@ export function ExcludedAppsBlock({
                           if (isComposingKey(e.nativeEvent)) return;
                           if (e.key === "Enter") {
                             e.preventDefault();
-                            void handleCreateAndAssignTag(rule);
+                            submitNewTag(rule);
                           }
                         }}
                       />
                       <button
                         type="button"
                         disabled={settingsBusy || tagBusy || !newTagName.trim()}
-                        onClick={() => void handleCreateAndAssignTag(rule)}
+                        onClick={() => {
+                          // This button is disabled once the name is used: focus stays on the field.
+                          newTagInputRef.current?.focus();
+                          submitNewTag(rule);
+                        }}
                       >
                         {t("common.add")}
                       </button>
@@ -523,7 +523,7 @@ export function ExcludedAppsBlock({
         >
           {t("settings.excludedAppsPickRecent")}
         </button>
-        <button ref={browseBtnRef} type="button" onClick={() => void handleBrowse()}>
+        <button type="button" onClick={() => void onBrowse()}>
           {t("settings.excludedAppsBrowse")}
         </button>
       </div>
@@ -581,7 +581,7 @@ export function ExcludedAppsBlock({
                   pickerSearchRef.current?.focus();
                 }}
               >
-                ✕
+                <Icon name="close" size={12} />
               </button>
             )}
           </div>
@@ -633,10 +633,14 @@ export function ExcludedAppsBlock({
                       </span>
                       {existingRule ? (
                         <span className={styles.candidateBadge}>
-                          ✓ {t(existingRule.exclude ? "settings.excludedAppsExcludedBadge" : "settings.appRulesAddedBadge")}
+                          <Icon name="check" size={12} />
+                          {t(existingRule.exclude ? "settings.excludedAppsExcludedBadge" : "settings.appRulesAddedBadge")}
                         </span>
                       ) : (
-                        <span className={styles.candidateAction}>+ {t("common.add")}</span>
+                        <span className={styles.candidateAction}>
+                          <Icon name="plus" size={12} />
+                          {t("common.add")}
+                        </span>
                       )}
                     </button>
                   </li>
@@ -673,8 +677,19 @@ export function ExcludedAppsBlock({
           placeholder={t("settings.excludedAppsPlaceholder")}
           onChange={(e) => setNewApp(e.target.value)}
         />
-        <button type="submit">{t("common.add")}</button>
+        <button type="submit" id={addAppId}>{t("common.add")}</button>
       </form>
+
+      {resume && (
+        <ConfirmDialog
+          title={t("settings.appRulesResumeTitle")}
+          message={t("settings.appRulesResumeMessage", { app: resume.exe })}
+          confirmLabel={t("settings.appRulesResumeConfirm")}
+          busy={settingsBusy || tagBusy}
+          onCancel={() => setResume(null)}
+          onConfirm={() => void confirmResume()}
+        />
+      )}
     </>
   );
 }

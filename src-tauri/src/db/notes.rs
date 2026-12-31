@@ -261,14 +261,23 @@ pub struct NewNote<'a> {
     pub bg_opacity: Option<u8>,
 }
 
+/// Logical size of a new note. It grows with the text size setting, so a new note holds as much
+/// text for someone who reads at 20 px; smaller text keeps the usual size.
+pub fn new_note_size(conn: &Connection) -> AppResult<(u32, u32)> {
+    let zoom = super::settings::text_zoom(conn)?.max(1.0);
+    let scaled = |side: u32| (f64::from(side) * zoom).round() as u32;
+    Ok((scaled(DEFAULT_W), scaled(DEFAULT_H)))
+}
+
 pub fn create(conn: &Connection, n: &NewNote) -> AppResult<Note> {
     let color = n.color.filter(|c| is_note_color(c)).unwrap_or("yellow");
     let opacity = validate_opacity(i64::from(n.bg_opacity.unwrap_or(DEFAULT_BG_OPACITY)))?;
     let z = max_z(conn)? + 1;
+    let (w, h) = new_note_size(conn)?;
     let id = conn.query_row(
         "INSERT INTO notes (doc, content_text, color, x, y, w, h, z, created_at, updated_at, title, bg_transparent, bg_opacity)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9, ?10, ?11, ?12) RETURNING id",
-        params![n.doc.unwrap_or(EMPTY_DOC), n.content_text, color, n.x, n.y, DEFAULT_W, DEFAULT_H, z, n.at, clean_title(n.title), n.bg_transparent, opacity],
+        params![n.doc.unwrap_or(EMPTY_DOC), n.content_text, color, n.x, n.y, w, h, z, n.at, clean_title(n.title), n.bg_transparent, opacity],
         |r| r.get::<_, i64>(0),
     )?;
     Ok(get(conn, id)?.expect("inserted note"))
@@ -990,6 +999,19 @@ mod tests {
         assert!(!set_desk(&c, 9999, true).unwrap());
         assert!(desk_windows(&c).unwrap().is_empty());
         assert!(c.execute("UPDATE notes SET desk = 2", []).is_err());
+    }
+
+    #[test]
+    fn a_new_note_grows_with_the_text_size_setting() {
+        let c = conn();
+        let size_at = |font: u32| {
+            super::super::settings::set(&c, super::super::settings::FONT_SIZE, &font).unwrap();
+            let note = create(&c, &NewNote::default()).unwrap();
+            (note.w, note.h)
+        };
+        assert_eq!(size_at(20), (400, 369));
+        assert_eq!(size_at(13), (DEFAULT_W, DEFAULT_H));
+        assert_eq!(size_at(11), (DEFAULT_W, DEFAULT_H));
     }
 
     #[test]

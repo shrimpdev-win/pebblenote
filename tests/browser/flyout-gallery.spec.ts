@@ -113,9 +113,11 @@ test("pinning, opening the menu, and keyboard selection keep the image gallery h
   await openApp(page, "flyout", { clips: imageClips });
   await page.getByRole("tab", { name: "Images", exact: true }).click();
   await expect(page.getByRole("option")).toHaveCount(imageClips.length);
+  // Gallery tiles show Paste and More only; pinning goes through the menu.
   await page.locator("#clip-102").hover();
-  await page.locator("#clip-102").getByRole("button", { name: "Pin (Ctrl+P)", exact: true }).click();
-  await expect(page.locator("#clip-102").getByRole("button", { name: "Unpin (Ctrl+P)", exact: true })).toBeAttached();
+  await page.locator("#clip-102").getByRole("button", { name: "More actions", exact: true }).click();
+  await page.getByRole("menuitem", { name: /^Pin/ }).click();
+  await expect(page.locator("#clip-102").getByRole("button", { name: "Unpin (Ctrl+P)", exact: true, includeHidden: true })).toBeAttached();
   expectContained(await galleryLayout(page));
   await page.locator("#clip-102").click({ button: "right" });
   await expect(page.getByRole("menu")).toBeVisible();
@@ -132,6 +134,29 @@ test("pinning, opening the menu, and keyboard selection keep the image gallery h
   await writeFile(testInfo.outputPath("selected-gallery-layout.json"), JSON.stringify(selected, null, 2));
 });
 
+test("arrow keys move through the image grid as it is laid out", async ({ page }) => {
+  await page.setViewportSize({ width: 400, height: 600 });
+  await routeImages(page);
+  await openApp(page, "flyout", { clips: imageClips });
+  await page.getByRole("tab", { name: "Images", exact: true }).click();
+  await expect(page.getByRole("option")).toHaveCount(imageClips.length);
+  const list = page.getByRole("listbox");
+  const current = (id: number) => expect(list).toHaveAttribute("aria-activedescendant", `clip-${id}`);
+  // Two columns at this width, from the empty search box.
+  for (const [key, id] of [["ArrowDown", 103], ["ArrowRight", 104], ["ArrowUp", 102], ["ArrowLeft", 101]] as const) {
+    await page.keyboard.press(key);
+    await current(id);
+  }
+  // With text typed, Left and Right stay with the caret; Down still moves by a row.
+  await page.getByRole("combobox").fill("image");
+  await expect(list).toHaveAttribute("aria-busy", "false");
+  await current(101);
+  await page.keyboard.press("ArrowLeft");
+  await current(101);
+  await page.keyboard.press("ArrowDown");
+  await current(103);
+});
+
 test("four filters wrap in keyboard order and legacy code clips remain accessible from Text", async ({ page }) => {
   await page.setViewportSize({ width: 400, height: 600 });
   await routeImages(page);
@@ -142,7 +167,7 @@ test("four filters wrap in keyboard order and legacy code clips remain accessibl
     { id: 4, kind: "image", preview: "Stored image", blobHash: wideHash },
   ] });
   await expect(page.getByRole("tab")).toHaveCount(4);
-  await expect(page.getByRole("tab", { name: "📌 Pinned", exact: true })).toHaveCount(0);
+  await expect(page.getByRole("tab", { name: /Pinned/ })).toHaveCount(0);
   await expect(page.getByRole("tab", { name: "Code", exact: true })).toHaveCount(0);
   await page.getByRole("tab", { name: "All", exact: true }).focus();
   for (const name of ["Text", "Images", "Links", "All"]) {

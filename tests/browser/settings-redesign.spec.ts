@@ -55,6 +55,58 @@ test("rows that moved are found in their new section and nowhere else", async ({
   await expect(clear).toBeVisible();
 });
 
+const historyClips = (n: number) => Array.from({ length: n }, (_, i) => ({ preview: `clip ${i + 1}` }));
+
+test("lowering a history limit asks first, but only when records would be deleted", async ({ page }) => {
+  await openApp(page, "settings", { clips: historyClips(150), settings: { retentionDays: 30, maxItems: 1000 } });
+  await section(page, "Clipboard history").click();
+  const keep = page.getByRole("combobox", { name: "Keep history for", exact: true });
+  const max = page.getByRole("combobox", { name: "Maximum items", exact: true });
+  const dialog = page.getByRole("alertdialog", { name: "Delete older clips now?", exact: true });
+
+  // Picking from a select focuses it; selectOption alone does not.
+  await keep.focus();
+  await keep.selectOption("7");
+  await expect(dialog).toContainText("more than 7 days ago are deleted right away");
+  await expect(dialog.getByRole("button", { name: "Cancel", exact: true })).toBeFocused();
+  await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
+  await expect(keep).toHaveValue("30");
+  await expect(keep).toBeFocused();
+  expect(await patches(page)).toEqual([]);
+
+  // Raising a limit, or one that already holds every record, saves at once.
+  await keep.selectOption("90");
+  await expect(keep).toHaveValue("90");
+  await max.selectOption("500");
+  await expect(max).toHaveValue("500");
+  await expect(dialog).toHaveCount(0);
+
+  await max.selectOption("100");
+  await expect(dialog).toContainText("Only the latest 100 clips are kept");
+  await dialog.getByRole("button", { name: "Change and delete", exact: true }).click();
+  await expect(dialog).toHaveCount(0);
+  await expect(max).toHaveValue("100");
+  expect(await patches(page)).toEqual([{ retentionDays: 90 }, { maxItems: 500 }, { maxItems: 100 }]);
+
+  // Unlimited is the highest limit; with no records there is nothing to ask about.
+  await openApp(page, "settings", { clips: [], settings: { retentionDays: 0 } });
+  await section(page, "Clipboard history").click();
+  await keep.selectOption("7");
+  await expect(keep).toHaveValue("7");
+  await expect(dialog).toHaveCount(0);
+});
+
+test("delete-all says how many records go; delete-unpinned says pinned ones stay", async ({ page }) => {
+  await openApp(page, "settings", { clips: historyClips(3) });
+  await section(page, "Clipboard history").click();
+  const dialog = page.getByRole("alertdialog");
+  await page.getByRole("button", { name: "Delete all", exact: true }).click();
+  await expect(dialog).toContainText("This deletes 3 clips and can't be undone.");
+  await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
+  await page.getByRole("button", { name: "Delete unpinned", exact: true }).click();
+  await expect(dialog).toContainText("Pinned clips and notes are kept.");
+});
+
 test("advanced folds start closed, count their rows and stay open when the section is shown again", async ({ page }) => {
   await openApp(page, "settings", { settings: { noteBackgrounds: ["a".repeat(64)] } });
   await page.route("http://mmblob.localhost/**", (route) => route.fulfill({
@@ -160,7 +212,9 @@ test("the status pill follows capture state and opens the clipboard history sect
   await openApp(page, "settings");
   await search(page).fill("theme");
   const pill = page.locator("aside").getByRole("button", { name: /^(Recording|Paused|Stopped)$/ });
-  await expect(pill).toHaveText("●Recording");
+  // The state is written out; a dot or icon repeats it without relying on colour.
+  await expect(pill).toHaveText("Recording");
+  await expect(pill.locator('[class*="pillDot"]')).toHaveCount(1);
   await pill.click();
   await expect(heading(page, "Clipboard history")).toBeVisible();
   await expect(section(page, "Clipboard history")).toHaveAttribute("aria-current", "page");
@@ -168,16 +222,18 @@ test("the status pill follows capture state and opens the clipboard history sect
   const capture = page.getByRole("switch", { name: /^Clipboard history/ });
   await capture.click();
   await expect(capture).not.toBeChecked();
-  await expect(pill).toHaveText("‖Paused");
+  await expect(pill).toHaveText("Paused");
+  await expect(pill.locator('svg[data-icon="pause"]')).toHaveCount(1);
   expect(await page.evaluate(() => (window as any).__mock.calls.filter((call: any) => call.cmd === "capture_set_paused").map((call: any) => call.args.paused))).toEqual([true]);
   await capture.click();
-  await expect(pill).toHaveText("●Recording");
+  await expect(pill).toHaveText("Recording");
   // A capture worker that stopped by itself is not the same as a pause.
   await page.evaluate(() => { const mock = (window as any).__mock; mock.emit("capture://health", { ...mock.health, workerRunning: false }); });
-  await expect(pill).toHaveText("!Stopped");
+  await expect(pill).toHaveText("Stopped");
+  await expect(pill.locator('svg[data-icon="warning"]')).toHaveCount(1);
   await expect(page.getByRole("status")).toContainText("Capture processing has stopped.");
   await section(page, "Notes").click();
-  await expect(pill).toHaveText("!Stopped");
+  await expect(pill).toHaveText("Stopped");
   await pill.click();
   await expect(heading(page, "Clipboard history")).toBeVisible();
 });
